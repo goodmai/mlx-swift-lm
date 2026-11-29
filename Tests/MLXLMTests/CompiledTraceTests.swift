@@ -86,7 +86,8 @@ final class CompiledTraceTests: XCTestCase {
     /// rules and `CompiledTrace` can be revisited.
     func testPlainCompileFreezesCapturedWeights() {
         let layer = ScaleLayer(2)
-        let captured = MLX.compile { [unowned layer] (x: MLXArray) in layer.forward(x) }
+        nonisolated(unsafe) let unchecked = layer
+        let captured = MLX.compile { (x: MLXArray) in unchecked.forward(x) }
 
         XCTAssertEqual(value(captured(MLXArray([Float(1)]))), 2)
 
