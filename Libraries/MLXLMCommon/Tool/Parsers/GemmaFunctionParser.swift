@@ -32,10 +32,10 @@ public struct GemmaFunctionParser: ToolCallParser, Sendable {
             text = text[startRange.upperBound...]
         }
         // An end tag inside an escaped string is data, not the close.
-        let body = String(text)
+        let frame = String(text)
         var endSearch = ToolCallFrameEndSearch(endTag: endTag, escapeMarker: marker)
-        if let end = endSearch.frameEnd(in: body) {
-            text = body[..<body.utf8.index(end, offsetBy: -endTag.utf8.count)]
+        if let end = endSearch.frameEnd(in: frame) {
+            text = frame[..<frame.utf8.index(end, offsetBy: -endTag.utf8.count)]
         }
 
         // Pattern: call:(\w+)\{(.*)\}, where the closing brace is the one that
