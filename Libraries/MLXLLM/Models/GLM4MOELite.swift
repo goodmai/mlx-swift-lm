@@ -11,117 +11,6 @@ import MLX
 import MLXLMCommon
 import MLXNN
 
-// MARK: - MultiLinear
-
-class MultiLinear: Module, Quantizable {
-    let inputDims: Int
-    let outputDims: Int
-    let numHeads: Int
-
-    @ParameterInfo(key: "weight") var weight: MLXArray
-
-    init(inputDims: Int, outputDims: Int, numHeads: Int) {
-        self.inputDims = inputDims
-        self.outputDims = outputDims
-        self.numHeads = numHeads
-
-        let scale = sqrt(1.0 / Float(inputDims))
-        _weight.wrappedValue = MLXRandom.uniform(
-            low: -scale,
-            high: scale,
-            [numHeads, outputDims, inputDims]
-        )
-        super.init()
-    }
-
-    func callAsFunction(_ x: MLXArray) -> MLXArray {
-        return x.matmul(weight.swappedAxes(-1, -2))
-    }
-
-    // MARK: - Quantizable conformance
-
-    public func toQuantized(groupSize: Int, bits: Int, mode: QuantizationMode) -> Module {
-        return QuantizedMultiLinear(
-            weight: weight,
-            groupSize: groupSize,
-            bits: bits,
-            mode: mode
-        )
-    }
-}
-
-// MARK: - QuantizedMultiLinear
-
-/// Quantized version of MultiLinear that handles packed 4-bit weights.
-/// This is the Swift equivalent of Python's QuantizedMultiLinear class (lines 89-129 in glm4_moe_lite.py).
-class QuantizedMultiLinear: Module, Quantized {
-    public let groupSize: Int
-    public let bits: Int
-    public let mode: QuantizationMode
-
-    @ParameterInfo(key: "weight") var weight: MLXArray
-    @ParameterInfo(key: "scales") var scales: MLXArray
-    @ParameterInfo(key: "biases") var biases: MLXArray?
-
-    /// Initialize from non-quantized weights (for conversion from MultiLinear)
-    init(
-        weight: MLXArray,
-        groupSize: Int,
-        bits: Int,
-        mode: QuantizationMode = .affine
-    ) {
-        self.groupSize = groupSize
-        self.bits = bits
-        self.mode = mode
-
-        let (quantizedWeight, scales, biases) = MLX.quantized(
-            weight, groupSize: groupSize, bits: bits, mode: mode
-        )
-        _weight.wrappedValue = quantizedWeight
-        _scales.wrappedValue = scales
-        _biases.wrappedValue = biases
-
-        super.init()
-        self.freeze()
-    }
-
-    /// Initialize with pre-quantized weights and scales (for loading from file)
-    init(
-        weight: MLXArray,
-        scales: MLXArray,
-        biases: MLXArray?,
-        groupSize: Int,
-        bits: Int,
-        mode: QuantizationMode = .affine
-    ) {
-        self.groupSize = groupSize
-        self.bits = bits
-        self.mode = mode
-
-        _weight.wrappedValue = weight
-        _scales.wrappedValue = scales
-        _biases.wrappedValue = biases
-
-        super.init()
-        self.freeze()
-    }
-
-    func callAsFunction(_ x: MLXArray) -> MLXArray {
-        // Use quantizedMM for efficient quantized matrix multiplication
-        // The weight is in shape [numHeads, outputDims, inputDims(packed)]
-        return quantizedMM(
-            x,
-            weight,
-            scales: scales,
-            biases: biases,
-            transpose: true,
-            groupSize: groupSize,
-            bits: bits,
-            mode: mode
-        )
-    }
-}
-
 // MARK: - Attention
 
 class GLM4MoELiteAttention: Module {
@@ -217,17 +106,6 @@ class GLM4MoELiteAttention: Module {
             scalingConfig: ropeScaling,
             maxPositionEmbeddings: maxPositionEmbeddings
         )
-    }
-
-    /// Helper to call a MultiLinear or QuantizedMultiLinear module
-    private func callMultiLinear(_ module: Module, _ x: MLXArray) -> MLXArray {
-        if let multiLinear = module as? MultiLinear {
-            return multiLinear(x)
-        } else if let quantized = module as? QuantizedMultiLinear {
-            return quantized(x)
-        } else {
-            fatalError("Module must be MultiLinear or QuantizedMultiLinear")
-        }
     }
 
     func callAsFunction(

@@ -76,6 +76,83 @@ final class DeepseekV3Tests: XCTestCase {
         XCTAssertEqual(logits.shape, [1, 3, 32])
     }
 
+    private func relativeGap(_ a: MLXArray, _ b: MLXArray) -> Float {
+        abs(a - b).max().item(Float.self) / abs(b).max().item(Float.self)
+    }
+
+    private let tokens = (0 ..< 12).map { Int32(($0 * 7 + 3) % 32) }
+
+    private func decode(_ model: DeepseekV3Model, latent: Bool, prefill: Int) throws -> (MLXArray, [KVCache]) {
+        model.latentKVCache = latent
+        defer { model.latentKVCache = true }
+        let cache = try model.newCache(parameters: nil)
+        var chunks = [model(MLXArray(Array(tokens[..<prefill])).reshaped(1, prefill), cache: cache)]
+        for token in tokens[prefill...] {
+            chunks.append(model(MLXArray([token]).reshaped(1, 1), cache: cache))
+        }
+        return (concatenated(chunks, axis: 1), cache)
+    }
+
+    /// The latent cache and the per-head expanded cache of earlier releases compute the same
+    /// attention: the prefill chunk takes the expanded form over the cached latent, each
+    /// single-token step the absorbed form.
+    func testLatentCacheMatchesExpandedCache() throws {
+        let model = DeepseekV3Model(try makeConfig())
+        for prefill in [1, 4] {
+            let (expanded, expandedCache) = try decode(model, latent: false, prefill: prefill)
+            let (latent, latentCache) = try decode(model, latent: true, prefill: prefill)
+            XCTAssertEqual(expandedCache[0].state.map(\.shape), [[1, 2, tokens.count, 4], [1, 2, tokens.count, 4]])
+            XCTAssertEqual(latentCache[0].state.map(\.shape), [[1, 1, tokens.count, 4], [1, 1, tokens.count, 2]])
+            XCTAssertLessThan(relativeGap(latent, expanded), 1e-4, "prefill \(prefill)")
+            XCTAssertEqual(argMax(latent, axis: -1).asArray(Int32.self), argMax(expanded, axis: -1).asArray(Int32.self))
+        }
+        let full = model(MLXArray(tokens).reshaped(1, tokens.count), cache: nil)
+        let (latent, _) = try decode(model, latent: true, prefill: 1)
+        XCTAssertLessThan(relativeGap(latent, full), 1e-4)
+    }
+
+    /// A checkpoint with one `kv_b_proj` keeps it: sanitize swaps the per-head modules for it,
+    /// and slicing it per head gives the logits of the same weights split into `embed_q`
+    /// (key rows, transposed) and `unembed_out` (value rows).
+    func testCombinedKvBProjMatchesPerHeadProjections() throws {
+        let perHead = DeepseekV3Model(try makeConfig())
+        var weights = Dictionary(uniqueKeysWithValues: perHead.parameters().flattened())
+        for layer in 0 ..< 2 {
+            let prefix = "model.layers.\(layer).self_attn"
+            let keys = try XCTUnwrap(weights.removeValue(forKey: "\(prefix).embed_q.weight")).swappedAxes(-1, -2)
+            let values = try XCTUnwrap(weights.removeValue(forKey: "\(prefix).unembed_out.weight"))
+            weights["\(prefix).kv_b_proj.weight"] = concatenated([keys, values], axis: 1).reshaped(2 * (2 + 4), 4)
+        }
+        let combined = DeepseekV3Model(try makeConfig())
+        let sanitized = combined.sanitize(weights: weights)
+        try combined.update(parameters: ModuleParameters.unflattened(sanitized), verify: [.all])
+        try combined.prepare()
+
+        let names = Set(combined.parameters().flattened().map(\.0))
+        XCTAssertTrue(names.contains("model.layers.0.self_attn.kv_b_proj.weight"))
+        XCTAssertFalse(names.contains("model.layers.0.self_attn.embed_q.weight"))
+        let (expected, _) = try decode(perHead, latent: true, prefill: 4)
+        let (sliced, _) = try decode(combined, latent: true, prefill: 4)
+        XCTAssertLessThan(relativeGap(sliced, expected), 1e-5)
+    }
+
+    func testValidationRefusesMLADimensionsTheAttentionCannotSplit() throws {
+        var config = try makeConfig()
+        XCTAssertNoThrow(try config.validateModelConfiguration())
+        config.qkRopeHeadDim = 3
+        XCTAssertThrowsError(try config.validateModelConfiguration())
+        config.qkRopeHeadDim = 2
+        config.qkNopeHeadDim = 0
+        XCTAssertThrowsError(try config.validateModelConfiguration())
+    }
+
+    func testCombinedProjectionWithABiasIsRefused() throws {
+        let config = try makeConfig().mla
+        let projections = MLAProjections.combined(Linear(4, 2 * (2 + 4), bias: true))
+        XCTAssertThrowsError(try projections.validate(config, context: "test"))
+        XCTAssertNoThrow(try MLAProjections.combined(Linear(4, 2 * (2 + 4), bias: false)).validate(config, context: "test"))
+    }
+
     func testSanitizeDropsPredictionLayerAfterDeepseekV3Stack() throws {
         let model = DeepseekV3Model(try makeConfig(numHiddenLayers: 61))
         let sanitized = model.sanitize(weights: [

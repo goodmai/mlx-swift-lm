@@ -65,6 +65,22 @@ public struct DeepseekV3Configuration: Codable, Sendable {
     }
 }
 
+extension DeepseekV3Configuration: ModelConfigurationValidating {
+    var mla: MLAConfig {
+        MLAConfig(
+            heads: numAttentionHeads, kvLoraRank: kvLoraRank, qkNopeHeadDim: qkNopeHeadDim,
+            qkRopeHeadDim: qkRopeHeadDim, vHeadDim: vHeadDim, ropeScaling: ropeScaling)
+    }
+
+    public func validateModelConfiguration() throws {
+        try mla.validate(context: "deepseek_v3")
+        if let qLoraRank, qLoraRank <= 0 {
+            throw ModelFactoryError.invalidConfiguration(
+                "deepseek_v3 needs a positive q_lora_rank or null, got \(qLoraRank)")
+        }
+    }
+}
+
 private func yarnFindCorrectionDim(
     numRotations: Float, dim: Float, base: Float = 10000, maxPositionEmbeddings: Float = 2048
 ) -> Float {
@@ -91,18 +107,21 @@ private func clippedSilu(_ x: MLXArray) -> MLXArray {
 }
 
 class DeepseekV3Attention: Module {
-    var config: DeepseekV3Configuration
-    var hiddenSize: Int
-    var numHeads: Int
-    var maxPositionEmbeddings: Int
-    var ropeTheta: Float
-    var qLoraRank: Int?
-    var qkRopeHeadDim: Int
-    var kvLoraRank: Int
-    var vHeadDim: Int
-    var qkNopeHeadDim: Int
-    var qHeadDim: Int
-    var scale: Float
+    let config: DeepseekV3Configuration
+    let mla: MLAConfig
+    let numHeads: Int
+    let qLoraRank: Int?
+    let qkRopeHeadDim: Int
+    let kvLoraRank: Int
+    let vHeadDim: Int
+    let qkNopeHeadDim: Int
+    let qHeadDim: Int
+
+    /// Plain caches hold the MLA latent: keys `[B, 1, S, kv_lora_rank]` (c_kv after
+    /// kv_a_layernorm), values `[B, 1, S, qk_rope_head_dim]` (the rotated k_pe all heads share).
+    /// `false` caches per-head keys and values as earlier releases did, kept to compare the two
+    /// forms. A cache holds one layout, so flip this only between sequences.
+    var latentKVCache = true
 
     let rope: RoPELayer
     @ModuleInfo(key: "q_proj") var qProj: Linear?
@@ -112,22 +131,21 @@ class DeepseekV3Attention: Module {
     @ModuleInfo(key: "o_proj") var oProj: Linear
     @ModuleInfo(key: "kv_a_proj_with_mqa") var kvAProjWithMqa: Linear
     @ModuleInfo(key: "kv_a_layernorm") var kvALayerNorm: RMSNorm
-    @ModuleInfo(key: "kv_b_proj") var kvBProj: Linear
+    @ModuleInfo(key: "embed_q") var embedQ: Module?
+    @ModuleInfo(key: "unembed_out") var unembedOut: Module?
+    @ModuleInfo(key: "kv_b_proj") var kvBProj: Linear?
 
     init(config: DeepseekV3Configuration) {
         self.config = config
-        self.hiddenSize = config.hiddenSize
+        self.mla = config.mla
         self.numHeads = config.numAttentionHeads
-        self.maxPositionEmbeddings = config.maxPositionEmbeddings
-        self.ropeTheta = config.ropeTheta
         self.qLoraRank = config.qLoraRank
         self.qkRopeHeadDim = config.qkRopeHeadDim
         self.kvLoraRank = config.kvLoraRank
         self.vHeadDim = config.vHeadDim
         self.qkNopeHeadDim = config.qkNopeHeadDim
         self.qHeadDim = config.qkNopeHeadDim + config.qkRopeHeadDim
-
-        self.scale = pow(Float(qHeadDim), -0.5)
+        let hiddenSize = config.hiddenSize
 
         if let qLoraRank = qLoraRank {
             self._qAProj.wrappedValue = Linear(
@@ -147,34 +165,42 @@ class DeepseekV3Attention: Module {
             bias: config.attentionBias
         )
         self._kvALayerNorm.wrappedValue = RMSNorm(dimensions: kvLoraRank, eps: 1e-6)
-        self._kvBProj.wrappedValue = Linear(
-            kvLoraRank,
-            numHeads * (qHeadDim - qkRopeHeadDim + vHeadDim),
-            bias: false
-        )
+        self._embedQ.wrappedValue = MultiLinear(
+            inputDims: qkNopeHeadDim, outputDims: kvLoraRank, numHeads: numHeads)
+        self._unembedOut.wrappedValue = MultiLinear(
+            inputDims: kvLoraRank, outputDims: vHeadDim, numHeads: numHeads)
         self._oProj.wrappedValue = Linear(
             numHeads * vHeadDim, hiddenSize, bias: config.attentionBias)
 
-        if let ropeScaling = config.ropeScaling {
-            let mScaleAllDim = ropeScaling["mscale_all_dim"]?.asFloat() ?? 0.0
-            if mScaleAllDim != 0 {
-                let scalingFactor = ropeScaling["factor"]?.asFloat() ?? 1.0
-                if scalingFactor > 1 {
-                    let s = 0.1 * mScaleAllDim * log(scalingFactor) + 1.0
-                    self.scale = self.scale * s * s
-                }
-            }
-        }
-
         self.rope = initializeRope(
-            dims: qkRopeHeadDim, base: ropeTheta, traditional: true,
-            scalingConfig: config.ropeScaling, maxPositionEmbeddings: maxPositionEmbeddings)
+            dims: qkRopeHeadDim, base: config.ropeTheta, traditional: true,
+            scalingConfig: config.ropeScaling,
+            maxPositionEmbeddings: config.maxPositionEmbeddings)
+    }
+
+    /// W_UK and W_UV as the checkpoint ships them: mlx-lm's per-head `embed_q` / `unembed_out`
+    /// (the default), or one `kv_b_proj` after ``useCombinedProjection()``.
+    var projections: MLAProjections {
+        if let kvBProj { return .combined(kvBProj) }
+        return .perHead(embedQ: embedQ!, unembedOut: unembedOut!)
+    }
+
+    /// Hugging Face checkpoints and older packs ship one `kv_b_proj`; the loader quantizes it
+    /// as a `Linear` when the pack did, and the latent forms slice it per head.
+    func useCombinedProjection() {
+        guard kvBProj == nil else { return }
+        update(
+            modules: ModuleChildren(values: [
+                "embed_q": .none, "unembed_out": .none,
+                "kv_b_proj": .value(
+                    Linear(kvLoraRank, numHeads * (qkNopeHeadDim + vHeadDim), bias: false)),
+            ]))
     }
 
     func callAsFunction(
         _ x: MLXArray, mask: MLXFast.ScaledDotProductAttentionMaskMode, cache: KVCache?
     ) -> MLXArray {
-        let (B, L, _) = (x.dim(0), x.dim(1), x.dim(2))
+        let (B, L) = (x.dim(0), x.dim(1))
 
         var q: MLXArray
         if qLoraRank == nil {
@@ -185,38 +211,58 @@ class DeepseekV3Attention: Module {
 
         q = q.reshaped(B, L, self.numHeads, self.qHeadDim).transposed(0, 2, 1, 3)
         let splitQ = split(q, indices: [qkNopeHeadDim], axis: -1)
-        var (qNope, qPe) = (splitQ[0], splitQ[1])
-        var compressedKv = self.kvAProjWithMqa(x)
-        let splitCompressedKv = split(compressedKv, indices: [kvLoraRank], axis: -1)
-        compressedKv = splitCompressedKv[0]
-        var kPe = splitCompressedKv[1]
-        kPe = kPe.reshaped(B, L, 1, self.qkRopeHeadDim).transposed(0, 2, 1, 3)
-        var kv = self.kvBProj(kvALayerNorm(compressedKv))
-        kv = kv.reshaped(B, L, self.numHeads, -1).transposed(0, 2, 1, 3)
-        let splitKv = split(kv, indices: [self.qkNopeHeadDim], axis: -1)
-
-        let (kNope, values) = (splitKv[0], splitKv[1])
-
+        let splitCompressedKv = split(self.kvAProjWithMqa(x), indices: [kvLoraRank], axis: -1)
+        let kvLatent = expandedDimensions(kvALayerNorm(splitCompressedKv[0]), axis: 1)
         let offset = cache?.ropeOffset
-        qPe = applyRotaryPosition(rope, to: qPe, offset: offset)
-        kPe = applyRotaryPosition(rope, to: kPe, offset: offset)
-        kPe = repeated(kPe, count: numHeads, axis: 1)
+        let qNope = splitQ[0]
+        let qPe = applyRotaryPosition(rope, to: splitQ[1], offset: offset)
+        let kPe = applyRotaryPosition(
+            rope, to: splitCompressedKv[1].reshaped(B, L, 1, qkRopeHeadDim).transposed(0, 2, 1, 3),
+            offset: offset)
 
-        let keys = concatenated([kNope, kPe], axis: -1)
-        let queries = concatenated([qNope, qPe], axis: -1)
+        let projections = checkedProjections()
+        let output: MLXArray
+        if latentKVCache {
+            precondition(
+                cache.map(Self.holdsLatent) ?? true,
+                "deepseek_v3 caches the MLA latent; \(cache.map { "\(type(of: $0))" } ?? "") attends over per-head keys and is refused rather than caching 21 times more"
+            )
+            let (latent, pe) = cache?.update(keys: kvLatent, values: kPe) ?? (kvLatent, kPe)
+            output = mla.attention(
+                qNope: qNope, qPe: qPe, latent: latent, pe: pe, mask: mask,
+                projections: projections)
+        } else {
+            output = attentionWithCacheUpdate(
+                queries: concatenated([qNope, qPe], axis: -1),
+                keys: mla.expandedKeys(latent: kvLatent, pe: kPe, projections: projections),
+                values: projections.unembed(kvLatent, mla),
+                cache: cache,
+                scale: mla.scale,
+                mask: mask
+            )
+        }
 
-        let output = attentionWithCacheUpdate(
-            queries: queries,
-            keys: keys,
-            values: values,
-            cache: cache,
-            scale: scale,
-            mask: mask
-        )
-        .transposed(0, 2, 1, 3)
-        .reshaped(B, L, -1)
+        return self.oProj(output.transposed(0, 2, 1, 3).reshaped(B, L, -1))
+    }
 
-        return self.oProj(output)
+    /// The forward refuses what ``DeepseekV3Model/prepare()`` reports at load: the loader
+    /// only logs a failed prepare, and wrong slices would decode silently.
+    private func checkedProjections() -> MLAProjections {
+        let projections = self.projections
+        do {
+            try projections.validate(mla, context: "deepseek_v3")
+        } catch {
+            preconditionFailure("\(error)")
+        }
+        return projections
+    }
+
+    /// Caches that attend from their own storage (quantized, TurboQuant, Quest, zoned, ...)
+    /// expect per-head keys and values; converting a latent cache to one of them mid-sequence
+    /// (kvBits) would mix the layouts. basalt refuses `--kv-bits` and those caches for this
+    /// family, and the latent path refuses them here.
+    private static func holdsLatent(_ cache: KVCache) -> Bool {
+        usesPlainAttentionCacheRoute(cache) && !(cache is KVCacheAttentionProtocol)
     }
 }
 
@@ -405,7 +451,17 @@ public class DeepseekV3ModelInner: Module {
 }
 
 public class DeepseekV3Model: Module, LLMModel, KVCacheDimensionProvider, LoRAModel {
-    public var kvHeads: [Int]
+    public var kvHeads: [Int] {
+        Array(repeating: latentKVCache ? 1 : args.numKeyValueHeads, count: args.numHiddenLayers)
+    }
+
+    /// Whether plain caches hold the shared MLA latent (the default) or per-head keys and
+    /// values (the layout of earlier releases, kept to compare the two forms). Caches made
+    /// under one setting must not be used under the other.
+    public var latentKVCache: Bool {
+        get { model.layers.first?.selfAttn.latentKVCache ?? true }
+        set { model.layers.forEach { $0.selfAttn.latentKVCache = newValue } }
+    }
 
     var args: DeepseekV3Configuration
     public var model: DeepseekV3ModelInner
@@ -413,7 +469,6 @@ public class DeepseekV3Model: Module, LLMModel, KVCacheDimensionProvider, LoRAMo
 
     public init(_ args: DeepseekV3Configuration) {
         self.args = args
-        self.kvHeads = Array(repeating: args.numKeyValueHeads, count: args.numHiddenLayers)
         self.model = DeepseekV3ModelInner(config: args)
         self._lmHead.wrappedValue = Linear(args.hiddenSize, args.vocabSize, bias: false)
     }
@@ -475,22 +530,13 @@ public class DeepseekV3Model: Module, LLMModel, KVCacheDimensionProvider, LoRAMo
             }
         }
 
-        // Current mlx-lm packs store kv_b_proj split per head into `embed_q`
-        // (W_UK transposed, [heads, kv_lora, qk_nope]) and `unembed_out`
-        // (W_UV, [heads, v, kv_lora]). This model keeps one kv_b_proj Linear, so
-        // rebuild it: the two forms compute the same attention.
-        for l in 0 ..< args.numHiddenLayers {
-            let prefix = "model.layers.\(l).self_attn"
-            guard let embedQ = Self.dense(newWeights, "\(prefix).embed_q", inputs: args.qkNopeHeadDim),
-                let unembedOut = Self.dense(newWeights, "\(prefix).unembed_out", inputs: args.kvLoraRank)
-            else { continue }
-            let perHead = concatenated([embedQ.transposed(0, 2, 1), unembedOut], axis: 1)
-            newWeights["\(prefix).kv_b_proj.weight"] = perHead.reshaped([-1, args.kvLoraRank])
-            for name in ["embed_q", "unembed_out"] {
-                for suffix in ["weight", "scales", "biases"] {
-                    newWeights["\(prefix).\(name).\(suffix)"] = nil
-                }
-            }
+        // Hugging Face checkpoints and older packs store one `kv_b_proj`
+        // ([heads * (qk_nope + v), kv_lora]) instead of mlx-lm's per-head `embed_q` and
+        // `unembed_out`. Keep it as it is, float or quantized: the latent forms slice it per
+        // head (MLAProjections.combined), so nothing is dequantized or requantized.
+        for l in 0 ..< args.numHiddenLayers
+        where newWeights["model.layers.\(l).self_attn.kv_b_proj.weight"] != nil {
+            model.layers[l].selfAttn.useCombinedProjection()
         }
 
         return newWeights.filter { key, _ in
@@ -498,17 +544,12 @@ public class DeepseekV3Model: Module, LLMModel, KVCacheDimensionProvider, LoRAMo
         }
     }
 
-    /// The float weight stored under `stem`, dequantized when the pack quantized it.
-    /// Bits and group size are inferred from the shapes, as mlx-lm does.
-    private static func dense(_ weights: [String: MLXArray], _ stem: String, inputs: Int) -> MLXArray? {
-        guard let weight = weights["\(stem).weight"] else { return nil }
-        guard let scales = weights["\(stem).scales"] else { return weight }
-        let bits = weight.dim(-1) * 32 / inputs
-        let groupSize = inputs / scales.dim(-1)
-        let biases = weights["\(stem).biases"]
-        let mode: QuantizationMode = biases != nil ? .affine : (bits == 8 ? .mxfp8 : .mxfp4)
-        return dequantized(
-            weight, scales: scales, biases: biases, groupSize: groupSize, bits: bits, mode: mode)
+    /// Refuses W_UK / W_UV the latent forms would compute wrongly (an adapter wrapping
+    /// `kv_b_proj`, a bias, an NVFP4 global scale, groups that straddle a head's rows).
+    public func prepare() throws {
+        for layer in model.layers {
+            try layer.selfAttn.projections.validate(args.mla, context: "deepseek_v3")
+        }
     }
 
     public var loraLayers: [Module] {
