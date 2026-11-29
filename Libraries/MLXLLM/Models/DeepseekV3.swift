@@ -122,6 +122,7 @@ class DeepseekV3Attention: Module {
     /// `false` caches per-head keys and values as earlier releases did, kept to compare the two
     /// forms. A cache holds one layout, so flip this only between sequences.
     var latentKVCache = true
+    private var validatedKvBProj: ValidatedProjection?
 
     let rope: RoPELayer
     @ModuleInfo(key: "q_proj") var qProj: Linear?
@@ -249,11 +250,13 @@ class DeepseekV3Attention: Module {
     /// only logs a failed prepare, and wrong slices would decode silently.
     private func checkedProjections() -> MLAProjections {
         let projections = self.projections
+        if let kvBProj, validatedKvBProj?.kvB === kvBProj { return projections }
         do {
             try projections.validate(mla, context: "deepseek_v3")
         } catch {
             preconditionFailure("\(error)")
         }
+        validatedKvBProj = kvBProj.map(ValidatedProjection.init)
         return projections
     }
 
@@ -263,6 +266,14 @@ class DeepseekV3Attention: Module {
     /// family, and the latent path refuses them here.
     private static func holdsLatent(_ cache: KVCache) -> Bool {
         usesPlainAttentionCacheRoute(cache) && !(cache is KVCacheAttentionProtocol)
+    }
+}
+
+private final class ValidatedProjection {
+    let kvB: Linear
+
+    init(_ kvB: Linear) {
+        self.kvB = kvB
     }
 }
 
@@ -412,7 +423,7 @@ class DeepseekV3DecoderLayer: Module {
 public class DeepseekV3ModelInner: Module {
     var config: DeepseekV3Configuration
     var vocabSize: Int
-    @ModuleInfo(key: "embed_tokens") var embedTokens: Embedding
+    @ModuleInfo(key: "embed_tokens") public var embedTokens: Embedding
     var layers: [DeepseekV3DecoderLayer]
     var startIdx: Int
     var endIdx: Int
@@ -437,8 +448,8 @@ public class DeepseekV3ModelInner: Module {
         self.pipelineSize = 1
     }
 
-    func callAsFunction(_ x: MLXArray, cache: [KVCache]?) -> MLXArray {
-        var h = embedTokens(x)
+    func callAsFunction(_ x: MLXArray, cache: [KVCache]?, inputEmbeddings: MLXArray? = nil) -> MLXArray {
+        var h = inputEmbeddings ?? embedTokens(x)
 
         let attentionMask = createAttentionMask(h: h, cache: cache?.first)
 
@@ -476,6 +487,12 @@ public class DeepseekV3Model: Module, LLMModel, KVCacheDimensionProvider, LoRAMo
     public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]? = nil) -> MLXArray {
         let out = model(inputs, cache: cache)
         return lmHead(out)
+    }
+
+    public func callAsFunction(
+        _ inputs: MLXArray, cache: [KVCache]?, inputEmbeddings: MLXArray?
+    ) -> MLXArray {
+        lmHead(model(inputs, cache: cache, inputEmbeddings: inputEmbeddings))
     }
 
     private func isMultiTokenPredictionLayer(_ key: String) -> Bool {

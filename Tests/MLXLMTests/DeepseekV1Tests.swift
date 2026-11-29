@@ -6,18 +6,17 @@ import Testing
 @testable import MLXLLM
 @testable import MLXLMCommon
 
-private func deepseekV1Config(_ extra: String = "") throws -> DeepseekV1Configuration {
-    let json = """
-        {\(extra)
-          "model_type": "deepseek", "vocab_size": 32, "hidden_size": 16, "intermediate_size": 32,
-          "moe_intermediate_size": 8, "num_hidden_layers": 3, "num_attention_heads": 4,
-          "num_key_value_heads": 2, "head_dim": 4, "n_routed_experts": 4, "n_shared_experts": 1,
-          "num_experts_per_tok": 2, "first_k_dense_replace": 1, "moe_layer_freq": 1,
-          "norm_topk_prob": false, "scoring_func": "softmax", "rms_norm_eps": 1e-5,
-          "rope_theta": 10000.0, "tie_word_embeddings": false
-        }
-        """
-    return try JSONDecoder().decode(DeepseekV1Configuration.self, from: Data(json.utf8))
+private func deepseekV1Config(_ overrides: [String: Any] = [:]) throws -> DeepseekV1Configuration {
+    let defaults: [String: Any] = [
+        "model_type": "deepseek", "vocab_size": 32, "hidden_size": 16, "intermediate_size": 32,
+        "moe_intermediate_size": 8, "num_hidden_layers": 3, "num_attention_heads": 4,
+        "num_key_value_heads": 2, "head_dim": 4, "n_routed_experts": 4, "n_shared_experts": 1,
+        "num_experts_per_tok": 2, "first_k_dense_replace": 1, "moe_layer_freq": 1,
+        "norm_topk_prob": false, "scoring_func": "softmax", "rms_norm_eps": 1e-5,
+        "rope_theta": 10000.0, "tie_word_embeddings": false,
+    ]
+    let json = try JSONSerialization.data(withJSONObject: defaults.merging(overrides) { $1 })
+    return try JSONDecoder().decode(DeepseekV1Configuration.self, from: json)
 }
 
 private func referenceExpert(_ glu: SwitchGLU, _ e: Int, _ x: MLXArray) -> MLXArray {
@@ -49,8 +48,46 @@ struct DeepseekV1Tests {
 
     @Test("A scoring function other than softmax is refused at load")
     func sigmoidRefused() throws {
-        let config = try deepseekV1Config("\"scoring_func\": \"sigmoid\",")
+        let config = try deepseekV1Config(["scoring_func": "sigmoid"])
         #expect(throws: ModelFactoryError.self) { try config.validateModelConfiguration() }
+    }
+
+    @Test(
+        "A config whose dimensions the attention or the router cannot split is refused at load",
+        arguments: [
+            ("num_attention_heads", 0), ("hidden_size", 0), ("num_hidden_layers", 0),
+            ("num_key_value_heads", 0), ("num_key_value_heads", 3), ("head_dim", 3), ("head_dim", 0),
+            ("vocab_size", 0), ("moe_layer_freq", 0), ("n_routed_experts", 0),
+            ("num_experts_per_tok", 0), ("num_experts_per_tok", 5),
+        ])
+    func invalidDimensionsRefused(_ key: String, _ value: Int) throws {
+        let config = try deepseekV1Config([key: value])
+        #expect(throws: ModelFactoryError.self) { try config.validateModelConfiguration() }
+    }
+
+    @Test("A config without head_dim takes hidden_size / num_attention_heads and still refuses zero heads")
+    func zeroHeadsWithoutHeadDimRefused() throws {
+        var config = try deepseekV1Config()
+        config.headDim = nil
+        try config.validateModelConfiguration()
+        config.attentionHeads = 0
+        #expect(throws: ModelFactoryError.self) { try config.validateModelConfiguration() }
+    }
+
+    @Test("Sanitize leaves an incomplete per-expert set unstacked, so the strict load reports the missing expert")
+    func sanitizeKeepsIncompleteExperts() throws {
+        let model = DeepseekV1Model(try deepseekV1Config())
+        var weights: [String: MLXArray] = [:]
+        for e in [0, 1, 3] {
+            weights["model.layers.1.mlp.experts.\(e).gate_proj.weight"] = MLXArray.zeros([8, 2])
+        }
+        for e in 0 ..< 4 {
+            weights["model.layers.1.mlp.experts.\(e).up_proj.weight"] = MLXArray.zeros([8, 2])
+        }
+        let out = model.sanitize(weights: weights)
+        #expect(out["model.layers.1.mlp.switch_mlp.gate_proj.weight"] == nil)
+        #expect([0, 1, 3].allSatisfy { out["model.layers.1.mlp.experts.\($0).gate_proj.weight"] != nil })
+        #expect(out["model.layers.1.mlp.switch_mlp.up_proj.weight"]?.shape == [4, 8, 2])
     }
 
     @Test("The MoE block equals a per-expert loop over softmax top-k weights plus the shared expert, as the reference moe_infer computes")

@@ -235,9 +235,10 @@ public class DeepseekV1Model: Module, LLMModel, KVCacheDimensionProvider {
             for projection in ["gate_proj", "up_proj", "down_proj"] {
                 for suffix in ["weight", "scales", "biases"]
                 where sanitized["\(prefix).experts.0.\(projection).\(suffix)"] != nil {
-                    let parts = (0 ..< experts).compactMap {
-                        sanitized.removeValue(forKey: "\(prefix).experts.\($0).\(projection).\(suffix)")
-                    }
+                    let keys = (0 ..< experts).map { "\(prefix).experts.\($0).\(projection).\(suffix)" }
+                    let parts = keys.compactMap { sanitized[$0] }
+                    guard parts.count == keys.count else { continue }
+                    keys.forEach { sanitized.removeValue(forKey: $0) }
                     sanitized["\(prefix).switch_mlp.\(projection).\(suffix)"] = MLX.stacked(parts)
                 }
             }
@@ -332,6 +333,7 @@ public struct DeepseekV1Configuration: Codable, Sendable {
 
 extension DeepseekV1Configuration: ModelConfigurationValidating {
     public func validateModelConfiguration() throws {
+        try validateDimensions()
         try validateRoPEConfiguration(ropeScaling, context: "DeepseekV1Configuration.rope_scaling")
         guard scoringFunction == "softmax" else {
             throw ModelFactoryError.invalidConfiguration(
@@ -340,6 +342,27 @@ extension DeepseekV1Configuration: ModelConfigurationValidating {
         if let routedExperts, numExpertsPerToken < 1 || numExpertsPerToken > routedExperts {
             throw ModelFactoryError.invalidConfiguration(
                 "DeepseekV1Configuration.num_experts_per_tok: \(numExpertsPerToken) is outside 1...\(routedExperts)")
+        }
+    }
+
+    private func validateDimensions() throws {
+        let positive = [
+            ("hidden_size", hiddenSize), ("num_hidden_layers", hiddenLayers),
+            ("num_attention_heads", attentionHeads), ("num_key_value_heads", resolvedKVHeads),
+            ("vocab_size", vocabularySize), ("moe_layer_freq", moeLayerFreq),
+            ("n_routed_experts", routedExperts ?? 1),
+        ]
+        if let (name, value) = positive.first(where: { $0.1 <= 0 }) {
+            throw ModelFactoryError.invalidConfiguration(
+                "DeepseekV1Configuration.\(name): needs a positive value, got \(value)")
+        }
+        guard attentionHeads.isMultiple(of: resolvedKVHeads) else {
+            throw ModelFactoryError.invalidConfiguration(
+                "DeepseekV1Configuration.num_attention_heads: \(attentionHeads) is not a multiple of num_key_value_heads \(resolvedKVHeads)")
+        }
+        guard resolvedHeadDim > 0, resolvedHeadDim.isMultiple(of: 2) else {
+            throw ModelFactoryError.invalidConfiguration(
+                "DeepseekV1Configuration.head_dim: RoPE rotates pairs, so it must be positive and even, got \(resolvedHeadDim)")
         }
     }
 }

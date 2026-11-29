@@ -204,9 +204,8 @@ public enum MLAProjections {
         }
     }
 
-    /// Refuses projections the slices would compute wrongly: an adapter or other wrapper (it
-    /// would be bypassed), a bias, an NVFP4 global scale, groups that straddle heads' rows, or
-    /// a row count that does not match the config.
+    private static let packedKeys: Set<String> = ["weight", "scales", "biases", "bias", "global_scale"]
+
     public func validate(_ config: MLAConfig, context: String) throws {
         func refuse(_ reason: String) -> any Error {
             ModelFactoryError.invalidConfiguration("\(context): \(reason)")
@@ -216,9 +215,10 @@ public enum MLAProjections {
             guard [embedQ, unembedOut].allSatisfy({ $0 is MultiLinear || $0 is QuantizedMultiLinear })
             else { throw refuse("embed_q and unembed_out must be MultiLinear or QuantizedMultiLinear") }
         case .combined(let kvB):
-            let kind = type(of: kvB)
-            guard kind == Linear.self || kind == QuantizedLinear.self else {
-                throw refuse("kv_b_proj is a \(kind); the latent forms slice only a Linear or QuantizedLinear")
+            let extra = Set(kvB.parameters().flattened().map(\.0)).subtracting(Self.packedKeys)
+            guard extra.isEmpty else {
+                throw refuse(
+                    "kv_b_proj is a \(type(of: kvB)) carrying \(extra.sorted()); the latent forms slice only the packed weight, scales and biases of a Linear or QuantizedLinear")
             }
             guard kvB.bias == nil else { throw refuse("kv_b_proj has a bias, which the latent forms cannot fold") }
             guard kvB.weight.dim(0) == config.heads * (config.qkNopeHeadDim + config.vHeadDim) else {
@@ -255,45 +255,46 @@ public enum MLAProjections {
 }
 
 extension MLAConfig {
-    /// One query attends in the absorbed form, more than one in the expanded form. Both take
-    /// the whole cached latent `[B, 1, S, kv_lora_rank]` and RoPE keys `[B, 1, S, qk_rope]`
-    /// and return `[B, H, L, v]`.
+    public static let absorbedQueryLimit = 64
+
     public func attention(
         qNope: MLXArray, qPe: MLXArray, latent: MLXArray, pe: MLXArray,
         mask: MLXFast.ScaledDotProductAttentionMaskMode, projections: MLAProjections
     ) -> MLXArray {
-        qNope.dim(2) == 1
-            ? absorbedDecode(
+        qNope.dim(2) <= Self.absorbedQueryLimit
+            ? absorbedAttention(
                 qNope: qNope, qPe: qPe, latent: latent, pe: pe, mask: mask, projections: projections)
             : expandedAttention(
                 qNope: qNope, qPe: qPe, latent: latent, pe: pe, mask: mask, projections: projections)
     }
 
-    /// Decode: scores = (q_nope · W_UK) · c_kvᵀ + q_pe · k_peᵀ, out = (softmax · c_kv) · W_UVᵀ.
-    /// The RoPE scores (`[B, H, 1, S]`, the size of the scores themselves) enter the attention
-    /// as an additive mask that also carries a padding mask, so keys and values are the one
-    /// cached latent stream, read once per head group.
-    public func absorbedDecode(
+    public func absorbedAttention(
         qNope: MLXArray, qPe: MLXArray, latent: MLXArray, pe: MLXArray,
         mask: MLXFast.ScaledDotProductAttentionMaskMode, projections: MLAProjections
     ) -> MLXArray {
-        precondition(qNope.dim(2) == 1, "the absorbed MLA form takes one query; expand longer chunks")
-        var peScores = matmul(qPe * scale, pe.swappedAxes(-1, -2))
-        if let allowed = mask.mask {
-            peScores =
-                allowed.dtype == .bool
-                ? MLX.where(allowed, peScores, MLXArray.maskFill(for: peScores.dtype))
-                : peScores + allowed.asType(peScores.dtype)
-        }
+        let peScores = matmul(qPe, pe.swappedAxes(-1, -2)) * scale
         let latentOut = MLXFast.scaledDotProductAttention(
             queries: projections.absorbQuery(qNope, self), keys: latent, values: latent,
-            scale: scale, mask: .array(peScores))
+            scale: scale, mask: .array(Self.masked(peScores, by: mask)))
         return projections.unembed(latentOut, self)
     }
 
-    /// Prefill and speculative verify: per-head keys and values rebuilt from the latent for
-    /// this chunk, under the caller's causal or array mask, so no `[B, H, L, S]` RoPE-score
-    /// mask is ever built.
+    private static func masked(
+        _ scores: MLXArray, by mask: MLXFast.ScaledDotProductAttentionMaskMode
+    ) -> MLXArray {
+        let allowed: MLXArray
+        switch mask {
+        case .causal:
+            let (queries, keys) = (scores.dim(-2), scores.dim(-1))
+            allowed = createCausalMask(n: queries, offset: keys - queries)
+        default:
+            guard let array = mask.mask else { return scores }
+            guard array.dtype == .bool else { return scores + array.asType(scores.dtype) }
+            allowed = array
+        }
+        return MLX.where(allowed, scores, MLXArray.maskFill(for: scores.dtype))
+    }
+
     public func expandedAttention(
         qNope: MLXArray, qPe: MLXArray, latent: MLXArray, pe: MLXArray,
         mask: MLXFast.ScaledDotProductAttentionMaskMode, projections: MLAProjections
