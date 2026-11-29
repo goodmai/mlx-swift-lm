@@ -219,24 +219,49 @@ public struct LFM3AudioEncoderConfiguration: Codable, Sendable {
     enum CodingKeys: String, CodingKey {
         case modelType = "model_type"
         case convChannels = "conv_channels"
+        case dimConv = "dim_conv"
         case hiddenSize = "hidden_size"
+        case dimOut = "dim_out"
         case numMelBins = "num_mel_bins"
+        case dimIn = "dim_in"
         case slidingWindow = "sliding_window"
         case textConfiguration = "text_config"
+        case lfm = "lfm"
     }
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         modelType =
             try container.decodeIfPresent(String.self, forKey: .modelType) ?? "lfm3_audio_encoder"
-        convChannels = try container.decodeIfPresent(Int.self, forKey: .convChannels) ?? 256
-        textConfiguration = try container.decode(TextConfiguration.self, forKey: .textConfiguration)
+        convChannels =
+            try container.decodeIfPresent(Int.self, forKey: .convChannels)
+            ?? container.decodeIfPresent(Int.self, forKey: .dimConv)
+            ?? 256
+        if let nested = try container.decodeIfPresent(TextConfiguration.self, forKey: .textConfiguration) {
+            textConfiguration = nested
+        } else {
+            textConfiguration = try container.decode(TextConfiguration.self, forKey: .lfm)
+        }
         hiddenSize =
             try container.decodeIfPresent(Int.self, forKey: .hiddenSize)
+            ?? container.decodeIfPresent(Int.self, forKey: .dimOut)
             ?? textConfiguration.hiddenSize
-        numMelBins = try container.decodeIfPresent(Int.self, forKey: .numMelBins) ?? 128
+        numMelBins =
+            try container.decodeIfPresent(Int.self, forKey: .numMelBins)
+            ?? container.decodeIfPresent(Int.self, forKey: .dimIn)
+            ?? 128
         slidingWindow = try container.decodeIfPresent(Int.self, forKey: .slidingWindow) ?? 32
         try validate(codingPath: container.codingPath)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(modelType, forKey: .modelType)
+        try container.encode(convChannels, forKey: .convChannels)
+        try container.encode(hiddenSize, forKey: .hiddenSize)
+        try container.encode(numMelBins, forKey: .numMelBins)
+        try container.encode(slidingWindow, forKey: .slidingWindow)
+        try container.encode(textConfiguration, forKey: .textConfiguration)
     }
 
     private func validate(codingPath: [any CodingKey]) throws {
@@ -268,7 +293,9 @@ public struct LFM3AudioConfiguration: Codable, Sendable {
     enum CodingKeys: String, CodingKey {
         case modelType = "model_type"
         case textConfiguration = "text_config"
+        case lfm = "lfm"
         case audioEncoderConfiguration = "audio_encoder_config"
+        case encoder = "encoder"
         case audioTokenId = "audio_token_id"
         case audioOutTokenId = "audio_out_token_id"
         case tieWordEmbeddings = "tie_word_embeddings"
@@ -277,10 +304,22 @@ public struct LFM3AudioConfiguration: Codable, Sendable {
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         modelType = try container.decodeIfPresent(String.self, forKey: .modelType) ?? "lfm3_audio"
-        textConfiguration = try container.decode(
+        if let text = try container.decodeIfPresent(
             LFM3VLConfiguration.TextConfiguration.self, forKey: .textConfiguration)
-        audioEncoderConfiguration = try container.decode(
+        {
+            textConfiguration = text
+        } else {
+            textConfiguration = try container.decode(
+                LFM3VLConfiguration.TextConfiguration.self, forKey: .lfm)
+        }
+        if let audioEncoder = try container.decodeIfPresent(
             LFM3AudioEncoderConfiguration.self, forKey: .audioEncoderConfiguration)
+        {
+            audioEncoderConfiguration = audioEncoder
+        } else {
+            audioEncoderConfiguration = try container.decode(
+                LFM3AudioEncoderConfiguration.self, forKey: .encoder)
+        }
         audioTokenId = try container.decodeIfPresent(Int.self, forKey: .audioTokenId) ?? 125_031
         audioOutTokenId =
             try container.decodeIfPresent(Int.self, forKey: .audioOutTokenId) ?? 125_032
@@ -294,6 +333,16 @@ public struct LFM3AudioConfiguration: Codable, Sendable {
                     debugDescription:
                         "LFM3Audio: audio_token_id and audio_out_token_id must be non-negative and distinct"))
         }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(modelType, forKey: .modelType)
+        try container.encode(textConfiguration, forKey: .textConfiguration)
+        try container.encode(audioEncoderConfiguration, forKey: .audioEncoderConfiguration)
+        try container.encode(audioTokenId, forKey: .audioTokenId)
+        try container.encode(audioOutTokenId, forKey: .audioOutTokenId)
+        try container.encode(tieWordEmbeddings, forKey: .tieWordEmbeddings)
     }
 }
 

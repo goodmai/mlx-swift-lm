@@ -356,6 +356,66 @@ struct LFM3AudioOmniTests {
         #expect(audioConfig.audioEncoderConfiguration.textConfiguration.numHiddenLayers == 17)
         #expect(audioConfig.textConfiguration.hiddenLayers == 24)
 
+        let publishedAudioFormatV1JSON = """
+            {
+              "model_type": "lfm3_audio",
+              "format_version": 1,
+              "encoder": {
+                "dim_in": 128,
+                "dim_conv": 256,
+                "dim_out": 768,
+                "sliding_window": 32,
+                "lfm": {
+                  "model_type": "lfm2",
+                  "block_auto_adjust_ff_dim": true,
+                  "block_ffn_dim_multiplier": 1.0,
+                  "block_multiple_of": 256,
+                  "conv_L_cache": 3,
+                  "conv_bias": false,
+                  "full_attn_idxs": null,
+                  "hidden_size": 768,
+                  "intermediate_size": 2560,
+                  "layer_types": \(realAudioEncoderLayerTypes),
+                  "norm_eps": 1e-5,
+                  "num_attention_heads": 8,
+                  "num_hidden_layers": 17,
+                  "num_key_value_heads": 4,
+                  "rope_parameters": {"rope_theta": 1000000.0, "rope_type": "default"}
+                }
+              },
+              "lfm": {
+                "model_type": "lfm3",
+                "vocab_size": 128000,
+                "hidden_size": 2048,
+                "intermediate_size": 7680,
+                "num_hidden_layers": 24,
+                "num_attention_heads": 16,
+                "num_key_value_heads": 4,
+                "head_dim": 128,
+                "norm_eps": 1e-5,
+                "conv_bias": false,
+                "conv_L_cache": 7,
+                "sliding_window": 256,
+                "use_sandwich_norm": true,
+                "tie_word_embeddings": true,
+                "layer_types": \(realLFM3TextLayerTypes),
+                "rope_parameters": {
+                  "full_attention": {"partial_rotary_factor": 0.5, "rope_theta": 1000000.0, "rope_type": "default"},
+                  "sliding_attention": {"rope_theta": 10000, "rope_type": "default"}
+                }
+              }
+            }
+            """
+        let v1AudioConfig = try JSONDecoder().decode(
+            LFM3AudioConfiguration.self, from: Data(publishedAudioFormatV1JSON.utf8))
+        #expect(v1AudioConfig.audioEncoderConfiguration.convChannels == 256)
+        #expect(v1AudioConfig.audioEncoderConfiguration.hiddenSize == 768)
+        #expect(v1AudioConfig.audioEncoderConfiguration.numMelBins == 128)
+        #expect(v1AudioConfig.audioEncoderConfiguration.slidingWindow == 32)
+        #expect(v1AudioConfig.audioEncoderConfiguration.textConfiguration.effectiveIntermediateSize == 1792)
+        #expect(v1AudioConfig.textConfiguration.hiddenLayers == 24)
+        #expect(v1AudioConfig.audioTokenId == 125_031)
+
         let audioProcessorJSON = """
             {
               "processor_class": "Lfm3AudioProcessor",
