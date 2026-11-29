@@ -267,7 +267,7 @@ final class DeepseekV3Tests: XCTestCase {
         XCTAssertNoThrow(try validate(packed))
         XCTAssertNoThrow(try validate(PackedKernelLinear(replacing: packed)))
         XCTAssertThrowsError(try validate(RotatedInputLinear(replacing: packed)))
-        let quantizedAdapter = try XCTUnwrap(QLoRALinear.from(linear: packed) as? QLoRALinear)
+        let quantizedAdapter = QLoRALinear(64, 2 * (32 + 32), linear: packed)
         XCTAssertThrowsError(try validate(quantizedAdapter))
         let float = Linear(64, 2 * (32 + 32), bias: false)
         XCTAssertNoThrow(try validate(float))
