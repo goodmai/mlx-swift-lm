@@ -120,6 +120,10 @@ struct TextToolCallRecoveryScanner: Sendable {
     private let maximumPotentialSignalPrefixLength: Int
     private let potentialPrefixEndCharacters: Set<Character>
     private let maximumBufferedByteCount: Int
+    /// Native frames are the selected parser's own calls, so they get the
+    /// processor's larger tool-call limit rather than the inspection budget.
+    private let maximumNativeFrameByteCount: Int
+    private var nativeFrameSearch: ToolCallFrameEndSearch?
     private let jsonScanner = JSONLeadingObjectScanner(startCharacter: "{")
     private let gemmaScanner = StructuredTextScanner(
         quotes: ["\""], escapeMarker: "<|\"|>")
@@ -155,7 +159,8 @@ struct TextToolCallRecoveryScanner: Sendable {
         policy: ToolCallRecoveryPolicy,
         tools: [[String: any Sendable]]?,
         allowedToolNames: Set<String>?,
-        maximumBufferedByteCount: Int = 65_536
+        maximumBufferedByteCount: Int = 65_536,
+        maximumNativeFrameByteCount: Int = 1_048_576
     ) {
         guard let tools, let allowedToolNames, !allowedToolNames.isEmpty else { return nil }
 
@@ -165,8 +170,14 @@ struct TextToolCallRecoveryScanner: Sendable {
         self.allowedToolNames = allowedToolNames
         self.allowedToolNamesByLength = allowedToolNames.sorted { $0.count > $1.count }
         self.maximumBufferedByteCount = maximumBufferedByteCount
+        self.maximumNativeFrameByteCount = maximumNativeFrameByteCount
 
         let primaryParser = primaryFormat.createParser()
+        self.nativeFrameSearch = primaryParser.endTag.map {
+            ToolCallFrameEndSearch(
+                endTag: $0,
+                escapeMarker: (primaryParser as? GemmaFunctionParser)?.escapeMarker)
+        }
         self.supportsBareJSON = primaryParser.supportsBareJSON
         var signals: [Signal] = []
         // Native markers win ties. Alternate dialects may never steal a
@@ -338,16 +349,12 @@ struct TextToolCallRecoveryScanner: Sendable {
                 buffer.removeAll(keepingCapacity: true)
                 break scanLoop
 
-            case .nativeFrame(let endMarker):
-                let frameEnd =
-                    endMarker == ToolCallFrameScanner.endTag
-                    ? ToolCallFrameScanner.frameEnd(in: buffer)
-                    : buffer.range(of: endMarker).map(\.upperBound)
-                if let frameEnd {
+            case .nativeFrame:
+                if let frameEnd = nativeFrameSearch?.frameEnd(in: buffer) {
                     let raw = String(buffer[..<frameEnd])
                     buffer = String(buffer[frameEnd...])
                     context = .response
-                    if raw.utf8.count > maximumBufferedByteCount {
+                    if raw.utf8.count > maximumNativeFrameByteCount {
                         previousSourceCharacter = raw.last
                         output.append(
                             .rejected(
@@ -358,7 +365,7 @@ struct TextToolCallRecoveryScanner: Sendable {
                     }
                     continue
                 }
-                if buffer.utf8.count > maximumBufferedByteCount {
+                if buffer.utf8.count > maximumNativeFrameByteCount {
                     let raw = buffer
                     buffer.removeAll(keepingCapacity: true)
                     previousSourceCharacter = raw.last
@@ -371,7 +378,7 @@ struct TextToolCallRecoveryScanner: Sendable {
                 break scanLoop
 
             case .nativeUntilEOS:
-                if buffer.utf8.count > maximumBufferedByteCount {
+                if buffer.utf8.count > maximumNativeFrameByteCount {
                     let raw = buffer
                     buffer.removeAll(keepingCapacity: true)
                     previousSourceCharacter = raw.last
@@ -422,6 +429,7 @@ struct TextToolCallRecoveryScanner: Sendable {
                     // Keep the whole frame buffered; it is emitted verbatim
                     // once its structural close arrives.
                     context = .nativeFrame(endMarker: endMarker)
+                    nativeFrameSearch?.reset()
 
                 case .nativeUntilEOS:
                     context = .nativeUntilEOS

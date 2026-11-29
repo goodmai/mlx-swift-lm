@@ -291,7 +291,8 @@ struct TextToolCallRecoveryTests {
         #expect(alternate.toolCalls.isEmpty)
         #expect(alternate.rejectedToolCalls.first?.reason == .resourceLimitExceeded)
 
-        let native = ToolCallProcessor(format: .json, tools: Self.tools)
+        let native = ToolCallProcessor(
+            format: .json, tools: Self.tools, maximumToolCallBufferByteCount: 65_536)
         let nativeText =
             #"<tool_call>{"name":"weather","arguments":{"city":""# + hugeValue
             + #""}}</tool_call>"#

@@ -41,7 +41,8 @@ public class ToolCallProcessor {
     private let supportsBareJSONFallback: Bool
     private var recoveryScanner: TextToolCallRecoveryScanner?
     private let maxJSONFallbackBufferLength = 32_768
-    private let maximumToolCallBufferByteCount = 65_536
+    private let maximumToolCallBufferByteCount: Int
+    private var frameEndSearch: ToolCallFrameEndSearch?
     private let jsonObjectScanner = JSONLeadingObjectScanner(startCharacter: "{")
     private var state = State.normal
     private var toolCallBuffer = ""
@@ -98,14 +99,24 @@ public class ToolCallProcessor {
     ///     only an exactly declared function name can be promoted by recovery.
     ///   - toolCallPolicy: Recovery and validation rules. Defaults to conservative
     ///     recovery and permissive schema validation; tool-name authorization always applies.
+    ///   - maximumToolCallBufferByteCount: The largest tool call, in UTF-8 bytes,
+    ///     that is buffered. A larger call is rejected as `resourceLimitExceeded`.
+    ///     The default of 1 MiB fits large file edits.
     public init(
         format: ToolCallFormat = .json,
         tools: [[String: any Sendable]]? = nil,
-        toolCallPolicy: ToolCallPolicy = .init()
+        toolCallPolicy: ToolCallPolicy = .init(),
+        maximumToolCallBufferByteCount: Int = 1_048_576
     ) {
         self.validationPolicy = toolCallPolicy.validation
         self.format = format
-        self.parser = format.createParser()
+        let parser = format.createParser()
+        self.parser = parser
+        self.maximumToolCallBufferByteCount = maximumToolCallBufferByteCount
+        self.frameEndSearch = parser.endTag.map {
+            ToolCallFrameEndSearch(
+                endTag: $0, escapeMarker: (parser as? GemmaFunctionParser)?.escapeMarker)
+        }
         self.tools = tools
         self.allowedToolNames = tools.map { tools in
             Set(
@@ -118,7 +129,8 @@ public class ToolCallProcessor {
             primaryFormat: format,
             policy: toolCallPolicy.recovery,
             tools: tools,
-            allowedToolNames: self.allowedToolNames)
+            allowedToolNames: self.allowedToolNames,
+            maximumNativeFrameByteCount: maximumToolCallBufferByteCount)
     }
 
     // MARK: - Computed Properties
@@ -131,13 +143,6 @@ public class ToolCallProcessor {
     /// The first character of the start tag for quick detection.
     private var startTagFirstChar: Character? {
         parser.startTag?.first
-    }
-
-    /// Whether the selected format frames calls with `<tool_call>` tags and
-    /// therefore closes frames only after a structurally complete payload.
-    private var usesStructuralToolCallFrame: Bool {
-        parser.startTag == ToolCallFrameScanner.startTag
-            && parser.endTag == ToolCallFrameScanner.endTag
     }
 
     // MARK: - Public Methods
@@ -734,6 +739,7 @@ public class ToolCallProcessor {
             leadingTokenWasRecorded = true
             guard toolCallBuffer.hasPrefix(startTag) else { return leadingToken }
             state = .collectingToolCall
+            frameEndSearch?.reset()
             fallthrough
 
         case .collectingToolCall:
@@ -743,20 +749,9 @@ public class ToolCallProcessor {
                 return leadingToken
             }
 
-            guard let endTag = parser.endTag else {
-                return leadingToken
-            }
-
-            // `<tool_call>` frames close only after a structurally complete
-            // payload, so a literal close marker inside a JSON string argument
-            // cannot truncate the frame and expose its suffix as new input.
-            // Other dialects keep the first textual close their parsers use.
-            let frameEnd =
-                usesStructuralToolCallFrame
-                ? ToolCallFrameScanner.frameEnd(in: toolCallBuffer)
-                : toolCallBuffer.range(of: endTag).map(\.upperBound)
-
-            if let frameEnd {
+            // A literal close marker inside a string argument cannot truncate
+            // the frame and expose its suffix as new input.
+            if let frameEnd = frameEndSearch?.frameEnd(in: toolCallBuffer) {
                 let bufferedToolCall = String(toolCallBuffer[..<frameEnd])
                 let trailingToken = String(toolCallBuffer[frameEnd...])
 

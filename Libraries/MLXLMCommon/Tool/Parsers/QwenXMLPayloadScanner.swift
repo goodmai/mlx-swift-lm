@@ -260,6 +260,13 @@ extension QwenXMLPayloadScanner.Payload {
     func toolCall(tools: [[String: any Sendable]]?) -> ToolCall {
         var arguments: [String: any Sendable] = [:]
         for parameter in parameters {
+            // A repeated non-string parameter keeps its first value; strings keep the last.
+            if arguments[parameter.name] != nil,
+                let type = getParameterType(funcName: name, paramName: parameter.name, tools: tools),
+                type.lowercased() != "string"
+            {
+                continue
+            }
             var value = String(parameter.value)
             // Trim a single leading/trailing newline (matching the Qwen3 Coder
             // reference implementation, which formats values on their own line).
@@ -338,5 +345,86 @@ enum ToolCallFrameScanner {
             return nil
         }
         return text.range(of: endTag).map(\.upperBound)
+    }
+}
+
+/// Resumable frame-close search over a buffer that only grows between calls,
+/// so a frame costs linear work however finely it is chunked.
+///
+/// - `</tool_call>` frames close structurally, per ``ToolCallFrameScanner``.
+///   That scan runs only after a new `</tool_call>` arrives, since a frame
+///   can only close on one.
+/// - Other frames close on the first end tag outside an escape-marker span
+///   (Gemma's `<|"|>`), so an end tag inside an escaped string is data.
+struct ToolCallFrameEndSearch: Sendable {
+    let endTag: String
+    let escapeMarker: String?
+
+    /// UTF-8 offset where the next search resumes. Everything before it has
+    /// been scanned and holds no close.
+    private var resumeOffset = 0
+    private var insideEscape = false
+
+    /// Bytes examined since the last reset, a structural scan counting the
+    /// whole buffer. Lets tests check that the work stays linear.
+    private(set) var examinedByteCount = 0
+
+    init(endTag: String, escapeMarker: String? = nil) {
+        self.endTag = endTag
+        self.escapeMarker = escapeMarker
+    }
+
+    mutating func reset() {
+        resumeOffset = 0
+        insideEscape = false
+        examinedByteCount = 0
+    }
+
+    /// The index just past the frame's close, or `nil` while `buffer` holds
+    /// no complete frame. Call `reset()` before searching a new frame.
+    mutating func frameEnd(in buffer: String) -> String.Index? {
+        let bytes = buffer.utf8
+        if endTag == ToolCallFrameScanner.endTag, escapeMarker == nil {
+            let newTag = firstMatch(of: [endTag], in: bytes, from: resumeOffset)
+            if newTag != nil { examinedByteCount += bytes.count }
+            let end = newTag.flatMap { _ in ToolCallFrameScanner.frameEnd(in: buffer) }
+            resumeOffset = max(resumeOffset, bytes.count - endTag.utf8.count + 1)
+            return end
+        }
+
+        let outside = [endTag] + [escapeMarker].compactMap { $0 }
+        let inside = [escapeMarker].compactMap { $0 }
+        var offset = resumeOffset
+        while let match = firstMatch(
+            of: insideEscape ? inside : outside, in: bytes, from: offset)
+        {
+            if !insideEscape, match.pattern == 0 {
+                return bytes.index(bytes.startIndex, offsetBy: match.offset + endTag.utf8.count)
+            }
+            insideEscape.toggle()
+            offset = match.offset + (escapeMarker?.utf8.count ?? 0)
+        }
+        let longest = (insideEscape ? inside : outside).map(\.utf8.count).max() ?? 0
+        resumeOffset = max(offset, bytes.count - longest + 1)
+        return nil
+    }
+
+    /// The earliest offset at or after `start` where one of `patterns`
+    /// begins, and which pattern it is.
+    private mutating func firstMatch(
+        of patterns: [String], in bytes: String.UTF8View, from start: Int
+    ) -> (offset: Int, pattern: Int)? {
+        var offset = min(start, bytes.count)
+        var index = bytes.index(bytes.startIndex, offsetBy: offset)
+        while index < bytes.endIndex {
+            examinedByteCount += 1
+            let rest = bytes[index...]
+            if let pattern = patterns.firstIndex(where: { rest.starts(with: $0.utf8) }) {
+                return (offset, pattern)
+            }
+            bytes.formIndex(after: &index)
+            offset += 1
+        }
+        return nil
     }
 }
