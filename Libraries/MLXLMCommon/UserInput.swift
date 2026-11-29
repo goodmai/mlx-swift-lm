@@ -299,18 +299,26 @@ public struct UserInput {
         public var minPixels: Int?
         public var maxPixels: Int?
 
+        /// Optional per-call override for the visual soft-token budget of
+        /// processors that take one (Gemma 4: 70, 140, 280, 560 or 1120).
+        /// When set it replaces the processor config's `max_soft_tokens` for
+        /// the images of this request; when `nil` the config value is used.
+        public var maxSoftTokens: Int?
+
         public init(
             resize: CGSize? = nil,
             video: VideoProcessing = VideoProcessing(),
             audio: AudioProcessing = AudioProcessing(),
             minPixels: Int? = nil,
-            maxPixels: Int? = nil
+            maxPixels: Int? = nil,
+            maxSoftTokens: Int? = nil
         ) {
             self.resize = resize
             self.video = video
             self.audio = audio
             self.minPixels = minPixels
             self.maxPixels = maxPixels
+            self.maxSoftTokens = maxSoftTokens
         }
     }
 

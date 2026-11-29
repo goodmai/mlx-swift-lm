@@ -2744,7 +2744,8 @@ public struct Gemma4Processor: UserInputProcessor {
     ) {
         let processedImage = MediaProcessing.apply(image, processing: processing)
         let srgbImage = MediaProcessing.inSRGBToneCurveSpace(processedImage)
-        let targetSize = config.aspectPreservingTargetSize(for: srgbImage.extent.size)
+        let targetSize = config.aspectPreservingTargetSize(
+            for: srgbImage.extent.size, maxSoftTokens: processing?.maxSoftTokens)
         let resizedImage =
             srgbImage.extent.size == targetSize
             ? srgbImage
@@ -3027,7 +3028,13 @@ public struct Gemma4ProcessorConfiguration: Codable, Sendable {
     ///
     /// Note the config's `size` entry is deliberately ignored, as in the
     /// Python reference — models ship a vestigial 224x224 there.
-    public func aspectPreservingTargetSize(for imageSize: CGSize) -> CGSize {
+    ///
+    /// `maxSoftTokens`, when given, replaces the configured budget for this
+    /// call (``UserInput/Processing/maxSoftTokens``).
+    public func aspectPreservingTargetSize(for imageSize: CGSize, maxSoftTokens: Int? = nil)
+        -> CGSize
+    {
+        let maxSoftTokens = maxSoftTokens ?? self.maxSoftTokens
         let kernelArea = poolingKernelSize * poolingKernelSize
         let maxPatches = maxSoftTokens * kernelArea
         let sideMultiple = poolingKernelSize * patchSize
@@ -3222,11 +3229,15 @@ public struct Gemma4UnifiedProcessorConfiguration: Decodable, Sendable {
         return CGSize(width: side, height: side)
     }
 
-    public func aspectRatioPreservingSize(for imageSize: CGSize) throws -> CGSize {
+    /// `maxSoftTokens`, when given, replaces the configured budget for this
+    /// call (``UserInput/Processing/maxSoftTokens``).
+    public func aspectRatioPreservingSize(for imageSize: CGSize, maxSoftTokens: Int? = nil) throws
+        -> CGSize
+    {
         let width = max(1, Int(ceil(imageSize.width)))
         let height = max(1, Int(ceil(imageSize.height)))
         let sideMultiple = max(1, patchSize * poolingKernelSize)
-        let maxTokens = max(1, maxSoftTokens)
+        let maxTokens = max(1, maxSoftTokens ?? self.maxSoftTokens)
 
         let targetPixels = Double(maxTokens * sideMultiple * sideMultiple)
         let resizeFactor = sqrt(targetPixels / Double(width * height))
@@ -3267,13 +3278,15 @@ public struct Gemma4UnifiedProcessor: UserInputProcessor {
         self.tokenizer = tokenizer
     }
 
-    private func patchify(_ pixelValues: MLXArray) -> (MLXArray, MLXArray, Int, THW) {
+    private func patchify(_ pixelValues: MLXArray, maxSoftTokens: Int) -> (
+        MLXArray, MLXArray, Int, THW
+    ) {
         let channels = pixelValues.dim(1)
         let height = pixelValues.dim(2)
         let width = pixelValues.dim(3)
         let patchHeight = height / config.modelPatchSize
         let patchWidth = width / config.modelPatchSize
-        let realCount = min(patchHeight * patchWidth, config.maxSoftTokens)
+        let realCount = min(patchHeight * patchWidth, maxSoftTokens)
         let patchDim = config.modelPatchSize * config.modelPatchSize * channels
 
         var patches = pixelValues.reshaped(
@@ -3283,12 +3296,12 @@ public struct Gemma4UnifiedProcessor: UserInputProcessor {
         if realCount < patches.dim(0) {
             patches = patches[..<realCount, 0...]
         }
-        if realCount < config.maxSoftTokens {
-            patches = padded(patches, widths: [.init((0, config.maxSoftTokens - realCount)), 0])
+        if realCount < maxSoftTokens {
+            patches = padded(patches, widths: [.init((0, maxSoftTokens - realCount)), 0])
         }
 
         var positionValues: [Int32] = []
-        positionValues.reserveCapacity(config.maxSoftTokens * 2)
+        positionValues.reserveCapacity(maxSoftTokens * 2)
         var emitted = 0
         for y in 0 ..< patchHeight {
             for x in 0 ..< patchWidth where emitted < realCount {
@@ -3297,12 +3310,12 @@ public struct Gemma4UnifiedProcessor: UserInputProcessor {
                 emitted += 1
             }
         }
-        while emitted < config.maxSoftTokens {
+        while emitted < maxSoftTokens {
             positionValues.append(-1)
             positionValues.append(-1)
             emitted += 1
         }
-        let positions = MLXArray(positionValues, [config.maxSoftTokens, 2])
+        let positions = MLXArray(positionValues, [maxSoftTokens, 2])
         return (patches, positions, realCount, THW(1, height, width))
     }
 
@@ -3314,6 +3327,7 @@ public struct Gemma4UnifiedProcessor: UserInputProcessor {
         var tokenCounts: [Int] = []
         var frames: [THW] = []
 
+        let maxSoftTokens = processing?.maxSoftTokens ?? config.maxSoftTokens
         for image in images {
             let processedImage = MediaProcessing.apply(image, processing: processing)
             let srgbImage = MediaProcessing.inSRGBToneCurveSpace(processedImage)
@@ -3321,7 +3335,8 @@ public struct Gemma4UnifiedProcessor: UserInputProcessor {
                 if config.doResize {
                     try MediaProcessing.resampleBicubic(
                         srgbImage,
-                        to: config.aspectRatioPreservingSize(for: srgbImage.extent.size))
+                        to: config.aspectRatioPreservingSize(
+                            for: srgbImage.extent.size, maxSoftTokens: maxSoftTokens))
                 } else {
                     srgbImage
                 }
@@ -3342,7 +3357,8 @@ public struct Gemma4UnifiedProcessor: UserInputProcessor {
                 .asType(pixelValues.dtype)
                 pixelValues = (pixelValues - mean) / std
             }
-            let (patches, positions, tokenCount, frame) = patchify(pixelValues)
+            let (patches, positions, tokenCount, frame) = patchify(
+                pixelValues, maxSoftTokens: maxSoftTokens)
             patchRows.append(patches)
             positionRows.append(positions)
             tokenCounts.append(tokenCount)
