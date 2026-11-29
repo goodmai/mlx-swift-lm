@@ -71,11 +71,17 @@ public final class VLMProcessorLoadingRegistry: @unchecked Sendable {
     public static let shared = VLMProcessorLoadingRegistry(resolvers: [
         Qwen35ProcessorLoadingResolver(),
         LFM3VLProcessorLoadingResolver(),
+        LFM3AudioProcessorLoadingResolver(),
+        LFM3OmniProcessorLoadingResolver(),
         ModelTypeProcessorResolver(processorTypes: [
             "mistral3": "Mistral3Processor",
             "gemma4_unified": "Gemma4UnifiedProcessor",
             "lfm3_vl": "Lfm3VlProcessor",
             "lfm3-vl": "Lfm3VlProcessor",
+            "lfm3_audio": "Lfm3AudioProcessor",
+            "lfm3-audio": "Lfm3AudioProcessor",
+            "lfm3_omni": "Lfm3OmniProcessor",
+            "lfm3-omni": "Lfm3OmniProcessor",
         ]),
     ])
 

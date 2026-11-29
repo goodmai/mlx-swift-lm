@@ -107,6 +107,10 @@ public enum VLMTypeRegistry {
         "lfm2-vl": create(LFM2VLConfiguration.self, LFM2VL.init),
         "lfm3_vl": create(LFM3VLConfiguration.self, LFM3VL.init),
         "lfm3-vl": create(LFM3VLConfiguration.self, LFM3VL.init),
+        "lfm3_audio": create(LFM3AudioConfiguration.self, LFM3Audio.init),
+        "lfm3-audio": create(LFM3AudioConfiguration.self, LFM3Audio.init),
+        "lfm3_omni": create(LFM3OmniConfiguration.self, LFM3Omni.init),
+        "lfm3-omni": create(LFM3OmniConfiguration.self, LFM3Omni.init),
         "glm_ocr": create(GlmOcrConfiguration.self, GlmOcr.init),
         "muse_glimmer": create(MuseGlimmerConfiguration.self, MuseGlimmer.init),
     ])
@@ -144,6 +148,10 @@ public enum VLMProcessorTypeRegistry {
             LFM2VLProcessorConfiguration.self, LFM2VLProcessor.init),
         "Lfm3VlProcessor": create(
             LFM3VLProcessorConfiguration.self, LFM3VLProcessor.init),
+        "Lfm3AudioProcessor": create(
+            LFM3AudioProcessorConfiguration.self, LFM3AudioProcessor.init),
+        "Lfm3OmniProcessor": create(
+            LFM3OmniProcessorConfiguration.self, LFM3OmniProcessor.init),
         "Glm46VProcessor": create(
             GlmOcrProcessorConfiguration.self, GlmOcrProcessor.init),
         "MuseGlimmerProcessor": create(
@@ -209,6 +217,18 @@ public class VLMRegistry: AbstractModelRegistry, @unchecked Sendable {
     static public let lfm3_vl_2B_4bit = ModelConfiguration(
         id: "LiquidAI/LFM3-VL-2B-MLX-4bit",
         defaultPrompt: "Describe the image in English",
+        extraEOSTokens: ["<|im_end|>"]
+    )
+
+    static public let lfm3_audio_2B_4bit = ModelConfiguration(
+        id: "LiquidAI/LFM3-Audio-2B-MLX-4bit",
+        defaultPrompt: "Transcribe the audio in English.",
+        extraEOSTokens: ["<|im_end|>"]
+    )
+
+    static public let lfm3_omni_2B_4bit = ModelConfiguration(
+        id: "LiquidAI/LFM3-Omni-2B-MLX-4bit",
+        defaultPrompt: "Describe the input in English.",
         extraEOSTokens: ["<|im_end|>"]
     )
 
@@ -315,6 +335,8 @@ public class VLMRegistry: AbstractModelRegistry, @unchecked Sendable {
             qwen3_5_35B_A3B_4bit,
             museGlimmer30B4bit,
             lfm3_vl_2B_4bit,
+            lfm3_audio_2B_4bit,
+            lfm3_omni_2B_4bit,
         ]
     }
 
