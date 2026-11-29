@@ -761,9 +761,14 @@ private class Gemma4TextExperts: Module {
         super.init()
     }
 
+    /// - Parameter logitsToKeep: the number of trailing positions whose output the caller
+    ///   reads. The KV-shared layers then run on those rows only, and the result holds
+    ///   just them (see ``Gemma4SharedLayerRows``). `nil`, or a model without KV-shared
+    ///   layers, keeps every row.
     func callAsFunction(
         _ inputs: MLXArray,
-        cache: [KVCache]? = nil
+        cache: [KVCache]? = nil,
+        logitsToKeep: Int? = nil
     ) -> MLXArray {
         let inputEmbeddings = embedTokens(inputs)
         var h = inputEmbeddings * embedScale
@@ -831,18 +836,29 @@ private class Gemma4TextExperts: Module {
         var intermediates = [(kv: Gemma4SharedKVState?, positionOffset: RoPEOffset?)](
             repeating: (nil, nil), count: config.numHiddenLayers)
         let probe = currentForwardProbe
+        // Probes observe every row of every layer, so they keep the full forward.
+        let sharedRows =
+            firstKvSharedLayerIdx > 0 && probe == nil
+            ? Gemma4SharedLayerRows(length: h.dim(1), logitsToKeep: logitsToKeep) : nil
 
         for (idx, layer) in layers.enumerated() {
             let prevIdx = previousKvs[idx]
             let sharedKV = intermediates[prevIdx].kv
-            let sharedPositionOffset = intermediates[prevIdx].positionOffset
+            var sharedPositionOffset = intermediates[prevIdx].positionOffset
 
-            let mask = maskByType[layer.layerType]
+            var mask = maskByType[layer.layerType]
+            var perLayerInput = perLayerInputs[idx]
+            if let sharedRows, idx >= firstKvSharedLayerIdx {
+                if idx == firstKvSharedLayerIdx { h = sharedRows.rows(h) }
+                sharedPositionOffset = sharedRows.offset(sharedPositionOffset)
+                mask = mask.map(sharedRows.mask)
+                perLayerInput = perLayerInput.map(sharedRows.rows)
+            }
             let (out, kvPair, positionOffset) = layer(
                 h,
                 mask: mask,
                 cache: fullCache[idx],
-                perLayerInput: perLayerInputs[idx],
+                perLayerInput: perLayerInput,
                 sharedKV: sharedKV,
                 positionOffset: sharedPositionOffset,
                 probe: probe
@@ -880,7 +896,16 @@ public class Gemma4TextModel: Module, LLMModel, KVCacheDimensionProvider {
     }
 
     public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
-        var out = model(inputs, cache: cache)
+        callAsFunction(inputs, cache: cache, logitsToKeep: nil)
+    }
+
+    /// Logits for the trailing `logitsToKeep` positions only, with the KV-shared layers
+    /// run on those rows alone; the cache is written exactly as by the full forward.
+    /// `nil` (or a model without KV-shared layers) returns every position.
+    public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?, logitsToKeep: Int?)
+        -> MLXArray
+    {
+        var out = model(inputs, cache: cache, logitsToKeep: logitsToKeep)
         if let lmHead {
             out = lmHead(out)
         } else {
@@ -975,6 +1000,28 @@ public class Gemma4TextModel: Module, LLMModel, KVCacheDimensionProvider {
                 slidingWindow: config.slidingWindow,
                 usesSlidingWindow: config.layerTypes[i] != "full_attention")
         }
+    }
+}
+
+// MARK: - Prefill
+
+extension Gemma4TextModel {
+    /// The default ``LLMModel`` prefill, except that with
+    /// ``PrefillParameters/lastRowLogitsOnly`` the forward over the tail it leaves runs
+    /// here and keeps the last position's logits only, so the KV-shared layers skip the
+    /// tail's other rows (goodmai/basalt#939). The cache ends up the same either way.
+    public func prepare(
+        _ input: LMInput, cache: [KVCache], state: LMOutput.State?, prefill: PrefillParameters
+    ) throws -> PrepareResult {
+        let tail = try prefillAllButTail(input, cache: cache, state: state, prefill: prefill)
+        guard prefill.lastRowLogitsOnly, tail.tokens.size > 1 else { return .tokens(tail) }
+        let logits = withPreparedCache(cache, lengths: tail.sequenceLengths) {
+            callAsFunction(
+                tail.tokens[.newAxis], cache: cache.isEmpty ? nil : cache, logitsToKeep: 1)
+        }
+        let total = input.text.tokens.size
+        prefill.progress?(total, total)
+        return .logits(LMOutput(logits: logits))
     }
 }
 

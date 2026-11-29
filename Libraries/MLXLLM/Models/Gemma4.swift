@@ -64,6 +64,13 @@ public class Gemma4Model: Module, LLMModel, KVCacheDimensionProvider {
         languageModel(inputs, cache: cache)
     }
 
+    /// Prefills through the text model, which honours ``PrefillParameters/lastRowLogitsOnly``.
+    public func prepare(
+        _ input: LMInput, cache: [KVCache], state: LMOutput.State?, prefill: PrefillParameters
+    ) throws -> PrepareResult {
+        try languageModel.prepare(input, cache: cache, state: state, prefill: prefill)
+    }
+
     public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
         var sanitized = [String: MLXArray]()
         for (key, value) in weights {

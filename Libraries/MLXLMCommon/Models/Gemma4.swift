@@ -27,3 +27,54 @@ public enum Gemma4SharedKVState {
         }
     }
 }
+
+/// The trailing rows a Gemma 4 forward keeps from its first KV-shared layer on.
+///
+/// KV-shared layers read an earlier layer's K/V and write no cache, so from the first of
+/// them on a row matters only if its output is read. When the caller reads the logits of
+/// the last `logitsToKeep` positions only, the hidden state and the per-layer inputs are
+/// cut to those rows before the first shared layer. Queries are the kept rows while keys
+/// and values stay the full shared K/V, so masks keep only the kept query rows and the
+/// RoPE offset moves to the first kept position: each kept row computes what it computes
+/// in the full forward. llama.cpp prunes the same way (`inp_prune_ids`, goodmai/basalt#939).
+package struct Gemma4SharedLayerRows {
+    /// Leading rows dropped.
+    package let skip: Int
+
+    /// `nil` when nothing would be dropped: `logitsToKeep` is `nil`, not positive, or
+    /// covers all `length` rows.
+    package init?(length: Int, logitsToKeep: Int?) {
+        guard let logitsToKeep, logitsToKeep > 0, logitsToKeep < length else { return nil }
+        skip = length - logitsToKeep
+    }
+
+    /// The kept rows of a `[B, L, ...]` array.
+    package func rows(_ x: MLXArray) -> MLXArray {
+        x[0..., skip...]
+    }
+
+    /// The kept query rows (axis -2) of an explicit mask. Symbolic causal masks already
+    /// align the queries to the last keys, and a mask broadcast over queries stays as is.
+    package func mask(_ mask: MLXFast.ScaledDotProductAttentionMaskMode)
+        -> MLXFast.ScaledDotProductAttentionMaskMode
+    {
+        switch mask {
+        case .array(let array): .array(queryRows(array))
+        case .arrays(let arrays): .arrays(arrays.map(queryRows))
+        case .causal, .none: mask
+        }
+    }
+
+    /// The RoPE offset of the first kept row.
+    package func offset(_ offset: RoPEOffset?) -> RoPEOffset {
+        switch offset {
+        case nil: .scalar(skip)
+        case .scalar(let value): .scalar(value + skip)
+        case .batch(let values): .batch(values + skip)
+        }
+    }
+
+    private func queryRows(_ mask: MLXArray) -> MLXArray {
+        mask.dim(-2) == 1 ? mask : mask[.ellipsis, skip..., 0...]
+    }
+}

@@ -27,6 +27,16 @@ extension LLMModel {
     ) throws
         -> PrepareResult
     {
+        .tokens(try prefillAllButTail(input, cache: cache, state: state, prefill: prefill))
+    }
+
+    /// The chunked prefill behind the default ``prepare(_:cache:state:prefill:)``: evaluates
+    /// the prompt into `cache` and returns the tail it leaves for the first sampled forward
+    /// (the whole prompt when it fits in one chunk). A model that runs that forward itself
+    /// overrides `prepare` and starts from here.
+    public func prefillAllButTail(
+        _ input: LMInput, cache: [KVCache], state: LMOutput.State?, prefill: PrefillParameters
+    ) throws -> LMInput.Text {
         let stepSize = prefill.resolvedStepSize()
         let y = input.text
         let total = y.tokens.size
@@ -35,7 +45,7 @@ extension LLMModel {
         // keeping short prompts bitwise-identical to the pre-chunking path.
         // `.unchunked` (forEachChunk processes nothing) takes the same route
         // at any prompt length.
-        guard total > stepSize else { return .tokens(y) }
+        guard total > stepSize else { return y }
 
         var processed = 0
         try withPreparedCache(cache, lengths: y.sequenceLengths) {
@@ -58,7 +68,7 @@ extension LLMModel {
             }
         }
 
-        return .tokens(y[processed...])
+        return y[processed...]
     }
 
     public func messageGenerator(tokenizer: Tokenizer) -> MessageGenerator {

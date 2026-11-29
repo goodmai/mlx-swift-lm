@@ -35,6 +35,14 @@ public struct PrefillParameters: Sendable {
     /// by a stored `GenerateParameters`) — capture weakly anything long-lived.
     public var progress: (@Sendable (_ processed: Int, _ total: Int) -> Void)?
 
+    /// The caller reads the logits of the last prompt position only.
+    ///
+    /// A model may then run the layers that write no cache (Gemma 4's KV-shared layers) on
+    /// that position alone during the forward that produces the logits, and the logits it
+    /// returns from `prepare` may hold just that position. The cache is the same either
+    /// way. Leave it `false` (the default) when every returned position is read.
+    public var lastRowLogitsOnly = false
+
     /// Strategy dividing the prompt into prefill forwards.
     public enum Chunking: Sendable {
         /// The fewest equal chunks that respect the step-size ceiling, so no

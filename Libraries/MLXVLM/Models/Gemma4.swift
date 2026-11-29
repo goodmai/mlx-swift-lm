@@ -256,7 +256,9 @@ private func gemma4PrepareTextOnly(
         asyncEval(cache)
     }
     if processed > 0 { eval(cache) }
-    let result = languageModel(y[0..., processed...], cache: convertedCache)
+    let result = languageModel(
+        y[0..., processed...], cache: convertedCache,
+        logitsToKeep: prefill.lastRowLogitsOnly ? 1 : nil)
     prefill.progress?(totalPositions, totalPositions)
     return .logits(result)
 }
@@ -1198,7 +1200,8 @@ final class Gemma4TextBackbone: Module {
         cache: [KVCache?]? = nil,
         perLayerInputs: MLXArray? = nil,
         tokenTypeIds: MLXArray? = nil,
-        emitDrafterState: Bool = false
+        emitDrafterState: Bool = false,
+        logitsToKeep: Int? = nil
     ) -> (
         hidden: MLXArray, sharedKV: [String: (MLXArray, MLXArray)]?,
         sharedKVSources: [String: Int]
@@ -1301,6 +1304,11 @@ final class Gemma4TextBackbone: Module {
         var intermediates = [(kv: Gemma4SharedKVState?, offset: RoPEOffset?)](
             repeating: (nil, nil), count: config.hiddenLayers)
         let probe = currentForwardProbe
+        // Probes observe every row of every layer and the drafter reads every hidden row,
+        // so both keep the full forward.
+        let sharedRows =
+            firstKVSharedLayerIdx > 0 && probe == nil && !emitDrafterState
+            ? Gemma4SharedLayerRows(length: h0.dim(1), logitsToKeep: logitsToKeep) : nil
         for (idx, layer) in layers.enumerated() {
             let sourceIdx = layerIdxToCacheIdx[idx]
             let layerCache: KVCache? =
@@ -1309,18 +1317,25 @@ final class Gemma4TextBackbone: Module {
                 } else {
                     nil
                 }
-            let layerMask =
+            var layerMask =
                 if layer.layerType == "full_attention" {
                     fullMask
                 } else {
                     slidingMask
                 }
-            let layerInput: MLXArray? =
+            var layerInput: MLXArray? =
                 if let finalPerLayerInputs {
                     finalPerLayerInputs[0..., 0..., idx, 0...]
                 } else {
                     nil
                 }
+            var sharedOffset = idx >= firstKVSharedLayerIdx ? intermediates[sourceIdx].offset : nil
+            if let sharedRows, idx >= firstKVSharedLayerIdx {
+                if idx == firstKVSharedLayerIdx { h = sharedRows.rows(h) }
+                layerMask = sharedRows.mask(layerMask)
+                layerInput = layerInput.map(sharedRows.rows)
+                sharedOffset = sharedRows.offset(sharedOffset)
+            }
             let (output, kvState, attentionOffset) = layer(
                 h,
                 mask: layerMask,
@@ -1328,8 +1343,7 @@ final class Gemma4TextBackbone: Module {
                 perLayerInput: layerInput,
                 sharedKV: idx >= firstKVSharedLayerIdx
                     ? intermediates[sourceIdx].kv : nil,
-                offset: idx >= firstKVSharedLayerIdx
-                    ? intermediates[sourceIdx].offset : nil,
+                offset: sharedOffset,
                 probe: probe
             )
             h = output
@@ -1426,13 +1440,15 @@ final class Gemma4TextLanguageModel: Module, KVCacheDimensionProvider {
         perLayerInputs: MLXArray? = nil,
         tokenTypeIds: MLXArray? = nil,
         mask: MLXFast.ScaledDotProductAttentionMaskMode? = nil,
-        emitDrafterState: Bool = false
+        emitDrafterState: Bool = false,
+        logitsToKeep: Int? = nil
     ) -> LMOutput {
         let (hidden, sharedKV, sharedKVSources) = model(
             inputs, inputsEmbeds: inputsEmbeds, mask: mask, cache: cache?.map { $0 as KVCache? },
             perLayerInputs: perLayerInputs,
             tokenTypeIds: tokenTypeIds,
-            emitDrafterState: emitDrafterState
+            emitDrafterState: emitDrafterState,
+            logitsToKeep: logitsToKeep
         )
         let logits: MLXArray
         if let lmHead {
@@ -2139,7 +2155,8 @@ public final class Gemma4: Module, VLMModel, KVCacheDimensionProvider {
                     inputIds: input.text.tokens,
                     imageTokenId: config.imageTokenId,
                     videoTokenId: config.videoTokenId,
-                    audioTokenId: config.audioTokenId)
+                    audioTokenId: config.audioTokenId),
+                logitsToKeep: prefill.lastRowLogitsOnly ? 1 : nil
             )
             let total = inputsEmbeds.dim(1)
             prefill.progress?(total, total)
@@ -2616,7 +2633,8 @@ public final class Gemma4Unified: Module, VLMModel, KVCacheDimensionProvider {
             cache: cache.map { $0 },
             inputsEmbeds: inputsEmbeds,
             perLayerInputs: perLayerInputs,
-            tokenTypeIds: tokenTypeIds
+            tokenTypeIds: tokenTypeIds,
+            logitsToKeep: prefill.lastRowLogitsOnly ? 1 : nil
         )
         let total = inputsEmbeds.dim(1)
         prefill.progress?(total, total)
