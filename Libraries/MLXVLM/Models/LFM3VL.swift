@@ -282,9 +282,9 @@ public struct LFM3VLConfiguration: Codable, Sendable {
 
 // MARK: - Vision Tower
 
-private enum LFM3Vision {
+enum LFM3Vision {
 
-    fileprivate struct AxialRotaryEmbedding {
+    struct AxialRotaryEmbedding {
         let headDim: Int
         let theta: Float
         let invFreq: MLXArray
@@ -336,7 +336,7 @@ private enum LFM3Vision {
         }
     }
 
-    fileprivate static func applyAxialRoPE(
+    static func applyAxialRoPE(
         _ q: MLXArray, _ k: MLXArray, cos: MLXArray, sin: MLXArray
     ) -> (MLXArray, MLXArray) {
         let qDtype = q.dtype
@@ -348,7 +348,7 @@ private enum LFM3Vision {
         return (qEmbed.asType(qDtype), kEmbed.asType(kDtype))
     }
 
-    fileprivate class Attention: Module {
+    class Attention: Module {
         let numHeads: Int
         let numKVHeads: Int
         let headDim: Int
@@ -423,7 +423,7 @@ private enum LFM3Vision {
         }
     }
 
-    fileprivate class VisionConv2d: Module {
+    class VisionConv2d: Module {
         let spatialMergeSize: Int
         let hiddenSize: Int
 
@@ -489,7 +489,7 @@ private enum LFM3Vision {
         }
     }
 
-    fileprivate class MLP: Module, UnaryLayer {
+    class MLP: Module, UnaryLayer {
         @ModuleInfo(key: "w1") var w1: Linear
         @ModuleInfo(key: "w2") var w2: Linear
         @ModuleInfo(key: "w3") var w3: Linear
@@ -505,7 +505,7 @@ private enum LFM3Vision {
         }
     }
 
-    fileprivate class VisionLayer: Module {
+    class VisionLayer: Module {
         let isAttentionLayer: Bool
 
         @ModuleInfo(key: "self_attn") var selfAttn: Attention?
@@ -542,7 +542,7 @@ private enum LFM3Vision {
         }
     }
 
-    fileprivate class VisionModel: Module {
+    class VisionModel: Module {
         let config: LFM3VLConfiguration.VisionConfiguration
         let rotaryPosEmb: AxialRotaryEmbedding
 
@@ -575,7 +575,7 @@ private enum LFM3Vision {
 
 // MARK: - Multimodal Projector
 
-private class LFM3VLMultiModalProjector: Module {
+class LFM3VLMultiModalProjector: Module {
     let inFeatures: Int
     let hiddenAct: String
 
@@ -583,13 +583,31 @@ private class LFM3VLMultiModalProjector: Module {
     @ModuleInfo(key: "linear_1") var linear1: Linear
     @ModuleInfo(key: "linear_2") var linear2: Linear
 
-    init(_ config: LFM3VLConfiguration) {
-        let visionHidden = config.visionConfiguration.hiddenSize
-        self.inFeatures = visionHidden * config.downsampleFactor * config.downsampleFactor
-        self.hiddenAct = config.projectorHiddenAct
-        _layerNorm.wrappedValue = LayerNorm(dimensions: visionHidden, eps: config.projectorLayerNormEps)
-        _linear1.wrappedValue = Linear(inFeatures, config.projectorHiddenSize, bias: config.projectorBias)
-        _linear2.wrappedValue = Linear(config.projectorHiddenSize, config.textConfiguration.hiddenSize, bias: config.projectorBias)
+    init(
+        visionHiddenSize: Int,
+        downsampleFactor: Int,
+        projectorHiddenSize: Int,
+        projectorHiddenAct: String,
+        projectorBias: Bool,
+        projectorLayerNormEps: Float,
+        textHiddenSize: Int
+    ) {
+        self.inFeatures = visionHiddenSize * downsampleFactor * downsampleFactor
+        self.hiddenAct = projectorHiddenAct
+        _layerNorm.wrappedValue = LayerNorm(dimensions: visionHiddenSize, eps: projectorLayerNormEps)
+        _linear1.wrappedValue = Linear(inFeatures, projectorHiddenSize, bias: projectorBias)
+        _linear2.wrappedValue = Linear(projectorHiddenSize, textHiddenSize, bias: projectorBias)
+    }
+
+    convenience init(_ config: LFM3VLConfiguration) {
+        self.init(
+            visionHiddenSize: config.visionConfiguration.hiddenSize,
+            downsampleFactor: config.downsampleFactor,
+            projectorHiddenSize: config.projectorHiddenSize,
+            projectorHiddenAct: config.projectorHiddenAct,
+            projectorBias: config.projectorBias,
+            projectorLayerNormEps: config.projectorLayerNormEps,
+            textHiddenSize: config.textConfiguration.hiddenSize)
     }
 
     func callAsFunction(_ imageFeatures: MLXArray) -> MLXArray {
@@ -609,9 +627,9 @@ private class LFM3VLMultiModalProjector: Module {
 
 // MARK: - Language Backbone
 
-private enum LFM3Language {
+enum LFM3Language {
 
-    fileprivate class Attention: Module {
+    class Attention: Module {
         let heads: Int
         let kvHeads: Int
         let scale: Float
@@ -666,7 +684,7 @@ private enum LFM3Language {
         }
     }
 
-    fileprivate class ShortConv: Module {
+    class ShortConv: Module {
         let hiddenSize: Int
         let lCache: Int
 
@@ -699,7 +717,7 @@ private enum LFM3Language {
         }
     }
 
-    fileprivate class MLP: Module, UnaryLayer {
+    class MLP: Module, UnaryLayer {
         @ModuleInfo(key: "w1") var w1: Linear
         @ModuleInfo(key: "w2") var w2: Linear
         @ModuleInfo(key: "w3") var w3: Linear
@@ -715,7 +733,7 @@ private enum LFM3Language {
         }
     }
 
-    fileprivate class DecoderLayer: Module {
+    class DecoderLayer: Module {
         let layerType: String
 
         @ModuleInfo(key: "self_attn") var attention: Attention?
@@ -760,7 +778,7 @@ private enum LFM3Language {
         }
     }
 
-    fileprivate class ModelInner: Module {
+    class ModelInner: Module {
         let args: LFM3VLConfiguration.TextConfiguration
         let layers: [DecoderLayer]
 
@@ -797,7 +815,7 @@ private enum LFM3Language {
         }
     }
 
-    fileprivate class LanguageModel: Module {
+    class LanguageModel: Module {
         let args: LFM3VLConfiguration.TextConfiguration
         let kvHeads: [Int]
 
@@ -820,6 +838,91 @@ private enum LFM3Language {
             let logits = lmHead?(out) ?? model.embedTokens.asLinear(out)
             return LMOutput(logits: logits)
         }
+    }
+}
+
+// MARK: - Shared Multimodal Helpers
+
+func lfm3ResolveVisionFrames(
+    for pixels: MLXArray, frames: [THW]?, spatialMergeSize: Int, modelName: String = "LFM3VL"
+) throws -> [THW] {
+    if let frames, !frames.isEmpty {
+        let expected = frames.reduce(0) { $0 + $1.product }
+        guard expected == pixels.dim(0) else {
+            throw VLMError.processing(
+                "\(modelName) vision patch count (\(pixels.dim(0))) does not match grid_thw product (\(expected))")
+        }
+        for frame in frames {
+            guard frame.t > 0, frame.h > 0, frame.w > 0,
+                  frame.h.isMultiple(of: spatialMergeSize), frame.w.isMultiple(of: spatialMergeSize)
+            else {
+                throw VLMError.processing(
+                    "\(modelName) grid_thw \(frame) must be positive with h and w divisible by merge_size \(spatialMergeSize)")
+            }
+        }
+        return frames
+    }
+    let patches = pixels.dim(0)
+    let side = Int(sqrt(Double(patches)))
+    guard side > 0, side * side == patches, side.isMultiple(of: spatialMergeSize) else {
+        throw VLMError.processing(
+            "\(modelName) requires explicit THW frames for non-square patch count \(patches)")
+    }
+    return [THW(1, side, side)]
+}
+
+func lfm3ScatterFeatures(
+    _ features: MLXArray, into embeds: MLXArray, ids: [Int], placeholderTokenId: Int, label: String
+) throws -> MLXArray {
+    var indices: [Int32] = []
+    for (i, id) in ids.enumerated() where id == placeholderTokenId {
+        indices.append(Int32(i))
+    }
+    guard indices.count == features.dim(0) else {
+        throw VLMError.processing(
+            "\(label) features and \(label.lowercased()) tokens do not match: tokens: \(indices.count), features: \(features.dim(0))")
+    }
+    guard !indices.isEmpty else { return embeds }
+    let shape = embeds.shape
+    let hidden = shape[shape.count - 1]
+    let flatEmbeds = embeds.reshaped(-1, hidden)
+    let flatFeatures = features.ndim == 2 ? features : features.reshaped(-1, hidden)
+    flatEmbeds[MLXArray(indices)] = flatFeatures.asType(flatEmbeds.dtype)
+    return flatEmbeds.reshaped(shape)
+}
+
+func lfm3PrefillEmbeddings(
+    _ inputEmbeddings: MLXArray,
+    languageModel: LFM3Language.LanguageModel,
+    cache: [any KVCache],
+    lengths: [Int]?,
+    prefill: PrefillParameters
+) throws -> PrepareResult {
+    let result = try withPreparedCache(cache, lengths: lengths) {
+        let total = inputEmbeddings.dim(1)
+        let processed = try prefill.forEachChunk(total: total) { range in
+            _ = languageModel(nil, cache: cache, inputsEmbeds: inputEmbeddings[0..., range, 0...])
+            asyncEval(cache)
+        }
+        if processed > 0 { eval(cache) }
+
+        let output = languageModel(
+            nil, cache: cache, inputsEmbeds: inputEmbeddings[0..., processed..., 0...])
+        prefill.progress?(total, total)
+        return output
+    }
+    return .logits(result)
+}
+
+func lfm3MakeHybridCache(
+    text: LFM3VLConfiguration.TextConfiguration, parameters: GenerateParameters?
+) throws -> [KVCache] {
+    try text.layerTypes.map { layerType in
+        guard layerType != "conv" else { return MambaCache() }
+        return try makeHybridAttentionKVCache(
+            parameters: parameters,
+            slidingWindow: text.slidingWindow,
+            usesSlidingWindow: layerType == "sliding_attention")
     }
 }
 
@@ -865,66 +968,24 @@ public class LFM3VL: Module, VLMModel, KVCacheDimensionProvider, PreparedInputSp
         let ids = batchedIds.flattened().asArray(Int.self)
 
         if let image {
-            let frames = try resolvedFrames(for: image.pixels, frames: image.frames)
+            let frames = try lfm3ResolveVisionFrames(
+                for: image.pixels, frames: image.frames,
+                spatialMergeSize: config.visionConfiguration.spatialMergeSize)
             let features = encodeVision(image.pixels, frames: frames).asType(embeds.dtype)
-            embeds = try scatterFeatures(
+            embeds = try lfm3ScatterFeatures(
                 features, into: embeds, ids: ids, placeholderTokenId: config.imageTokenId, label: "Image")
         }
 
         if let video {
-            let frames = try resolvedFrames(for: video.pixels, frames: video.frames)
+            let frames = try lfm3ResolveVisionFrames(
+                for: video.pixels, frames: video.frames,
+                spatialMergeSize: config.visionConfiguration.spatialMergeSize)
             let features = encodeVision(video.pixels, frames: frames).asType(embeds.dtype)
-            embeds = try scatterFeatures(
+            embeds = try lfm3ScatterFeatures(
                 features, into: embeds, ids: ids, placeholderTokenId: config.videoTokenId, label: "Video")
         }
 
         return embeds
-    }
-
-    private func resolvedFrames(for pixels: MLXArray, frames: [THW]?) throws -> [THW] {
-        if let frames, !frames.isEmpty {
-            let expected = frames.reduce(0) { $0 + $1.product }
-            guard expected == pixels.dim(0) else {
-                throw VLMError.processing(
-                    "LFM3VL vision patch count (\(pixels.dim(0))) does not match grid_thw product (\(expected))")
-            }
-            let merge = config.visionConfiguration.spatialMergeSize
-            for frame in frames {
-                guard frame.t > 0, frame.h > 0, frame.w > 0,
-                      frame.h.isMultiple(of: merge), frame.w.isMultiple(of: merge)
-                else {
-                    throw VLMError.processing(
-                        "LFM3VL grid_thw \(frame) must be positive with h and w divisible by merge_size \(merge)")
-                }
-            }
-            return frames
-        }
-        let patches = pixels.dim(0)
-        let side = Int(sqrt(Double(patches)))
-        let merge = config.visionConfiguration.spatialMergeSize
-        guard side > 0, side * side == patches, side.isMultiple(of: merge) else {
-            throw VLMError.processing(
-                "LFM3VL requires explicit THW frames for non-square patch count \(patches)")
-        }
-        return [THW(1, side, side)]
-    }
-
-    private func scatterFeatures(
-        _ features: MLXArray, into embeds: MLXArray, ids: [Int], placeholderTokenId: Int, label: String
-    ) throws -> MLXArray {
-        var indices: [Int] = []
-        for (i, id) in ids.enumerated() where id == placeholderTokenId {
-            indices.append(i)
-        }
-        guard indices.count == features.dim(0) else {
-            throw VLMError.processing(
-                "\(label) features and \(label.lowercased()) tokens do not match: tokens: \(indices.count), features: \(features.dim(0))")
-        }
-        guard !indices.isEmpty else { return embeds }
-        var result = embeds
-        let reshaped = features.ndim == 2 ? features.expandedDimensions(axis: 0) : features
-        result[0..., MLXArray(indices), 0...] = reshaped
-        return result
     }
 
     public func prepare(
@@ -932,22 +993,12 @@ public class LFM3VL: Module, VLMModel, KVCacheDimensionProvider, PreparedInputSp
     ) throws -> PrepareResult {
         let inputEmbeddings = try buildInputEmbeddings(
             inputIds: input.text.tokens, image: input.image, video: input.video)
-
-        let result = try withPreparedCache(cache, lengths: input.text.sequenceLengths) {
-            let total = inputEmbeddings.dim(1)
-            let processed = try prefill.forEachChunk(total: total) { range in
-                _ = languageModel(nil, cache: cache, inputsEmbeds: inputEmbeddings[0..., range, 0...])
-                asyncEval(cache)
-            }
-            if processed > 0 { eval(cache) }
-
-            let output = languageModel(
-                nil, cache: cache, inputsEmbeds: inputEmbeddings[0..., processed..., 0...])
-            prefill.progress?(total, total)
-            return output
-        }
-
-        return .logits(result)
+        return try lfm3PrefillEmbeddings(
+            inputEmbeddings,
+            languageModel: languageModel,
+            cache: cache,
+            lengths: input.text.sequenceLengths,
+            prefill: prefill)
     }
 
     public func callAsFunction(_ inputs: MLXArray, cache: [any KVCache]?) -> MLXArray {
@@ -998,14 +1049,7 @@ public class LFM3VL: Module, VLMModel, KVCacheDimensionProvider, PreparedInputSp
     }
 
     public func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
-        let text = config.textConfiguration
-        return try text.layerTypes.map { layerType in
-            guard layerType != "conv" else { return MambaCache() }
-            return try makeHybridAttentionKVCache(
-                parameters: parameters,
-                slidingWindow: text.slidingWindow,
-                usesSlidingWindow: layerType == "sliding_attention")
-        }
+        try lfm3MakeHybridCache(text: config.textConfiguration, parameters: parameters)
     }
 }
 
@@ -1159,6 +1203,29 @@ public struct LFM3VLProcessorConfiguration: Codable, Sendable {
             patchSize: config.patchSize,
             temporalPatchSize: config.temporalPatchSize)
     }
+
+    var asImageProcessorConfig: ImageProcessorConfig {
+        ImageProcessorConfig(
+            imageMean: imageMean,
+            imageStd: imageStd,
+            mergeSize: mergeSize,
+            patchSize: patchSize,
+            temporalPatchSize: temporalPatchSize,
+            minPixels: minPixels,
+            maxPixels: maxPixels,
+            size: nil)
+    }
+
+    var asVideoProcessorConfig: VideoProcessorConfig {
+        VideoProcessorConfig(
+            fps: videoFPS,
+            mergeSize: videoMergeSize,
+            patchSize: videoPatchSize,
+            temporalPatchSize: videoTemporalPatchSize,
+            minPixels: videoMinPixels,
+            maxPixels: videoMaxPixels,
+            size: nil)
+    }
 }
 
 public struct LFM3VLMessageGenerator: MessageGenerator {
@@ -1296,6 +1363,55 @@ public struct LFM3VLProcessor: UserInputProcessor {
         return result
     }
 
+    func preprocessVideos(
+        _ videos: [UserInput.Video], processing: UserInput.Processing
+    ) async throws -> (pixels: MLXArray, frames: [THW], timestamps: [[Double]]) {
+        let factor = config.videoPatchSize * config.videoMergeSize
+        let maxPixels = resolvedMaxPixels(
+            processing: processing, factor: factor, ceiling: config.videoMaxPixels)
+        var videoPatches: [MLXArray] = []
+        var videoTHWs: [THW] = []
+        var videoTimestamps: [[Double]] = []
+
+        for video in videos {
+            var resizedSize: CGSize = .zero
+            let sequence = try await MediaProcessing.asProcessedSequence(
+                video,
+                processing: processing.video,
+                targetFPS: { _ in config.videoFPS }
+            ) { frame in
+                let applied = MediaProcessing.apply(
+                    try frame.image.asCIImage(), processing: processing)
+                if resizedSize == .zero {
+                    let size = applied.extent.size
+                    let (h, w) = try QwenVL.targetSize(
+                        height: Int(size.height),
+                        width: Int(size.width),
+                        factor: factor,
+                        minPixels: processing.minPixels ?? config.videoMinPixels,
+                        maxPixels: maxPixels)
+                    resizedSize = CGSize(width: w, height: h)
+                }
+                let resampled = MediaProcessing.resampleBicubic(
+                    MediaProcessing.inSRGBToneCurveSpace(applied), to: resizedSize)
+                let normalized = MediaProcessing.normalize(
+                    resampled, mean: config.imageMeanTuple, std: config.imageStdTuple)
+                return VideoFrame(image: .ciImage(normalized), timeStamp: frame.timeStamp)
+            }
+            let (patches, thw) = try QwenVL.patchify(
+                images: sequence.frames,
+                mergeSize: config.videoMergeSize,
+                patchSize: config.videoPatchSize,
+                temporalPatchSize: config.videoTemporalPatchSize)
+            videoPatches.append(patches)
+            videoTHWs.append(thw)
+            let step = Double(config.videoTemporalPatchSize) / max(config.videoFPS, 1e-3)
+            videoTimestamps.append((0 ..< thw.t).map { (Double($0) + 0.5) * step })
+        }
+
+        return (concatenated(videoPatches, axis: 0), videoTHWs, videoTimestamps)
+    }
+
     public func prepare(input: UserInput) async throws -> LMInput {
         let messages = LFM3VLMessageGenerator().generate(
             from: input.removingSpecialTokenLabels(using: tokenizer))
@@ -1321,50 +1437,9 @@ public struct LFM3VLProcessor: UserInputProcessor {
 
         var processedVideo: LMInput.ProcessedVideo?
         if !input.videos.isEmpty {
-            let factor = config.videoPatchSize * config.videoMergeSize
-            let maxPixels = resolvedMaxPixels(
-                processing: input.processing, factor: factor, ceiling: config.videoMaxPixels)
-            var videoPatches: [MLXArray] = []
-            var videoTHWs: [THW] = []
-            var videoTimestamps: [[Double]] = []
-
-            for video in input.videos {
-                var resizedSize: CGSize = .zero
-                let sequence = try await MediaProcessing.asProcessedSequence(
-                    video,
-                    processing: input.processing.video,
-                    targetFPS: { _ in config.videoFPS }
-                ) { frame in
-                    let applied = MediaProcessing.apply(
-                        try frame.image.asCIImage(), processing: input.processing)
-                    if resizedSize == .zero {
-                        let size = applied.extent.size
-                        let (h, w) = try QwenVL.targetSize(
-                            height: Int(size.height),
-                            width: Int(size.width),
-                            factor: factor,
-                            minPixels: input.processing.minPixels ?? config.videoMinPixels,
-                            maxPixels: maxPixels)
-                        resizedSize = CGSize(width: w, height: h)
-                    }
-                    let resampled = MediaProcessing.resampleBicubic(
-                        MediaProcessing.inSRGBToneCurveSpace(applied), to: resizedSize)
-                    let normalized = MediaProcessing.normalize(
-                        resampled, mean: config.imageMeanTuple, std: config.imageStdTuple)
-                    return VideoFrame(image: .ciImage(normalized), timeStamp: frame.timeStamp)
-                }
-                let (patches, thw) = try QwenVL.patchify(
-                    images: sequence.frames,
-                    mergeSize: config.videoMergeSize,
-                    patchSize: config.videoPatchSize,
-                    temporalPatchSize: config.videoTemporalPatchSize)
-                videoPatches.append(patches)
-                videoTHWs.append(thw)
-                let step = Double(config.videoTemporalPatchSize) / max(config.videoFPS, 1e-3)
-                videoTimestamps.append((0 ..< thw.t).map { (Double($0) + 0.5) * step })
-            }
-
-            processedVideo = .init(pixels: concatenated(videoPatches, axis: 0), frames: videoTHWs)
+            let (videoPixels, videoTHWs, videoTimestamps) = try await preprocessVideos(
+                input.videos, processing: input.processing)
+            processedVideo = .init(pixels: videoPixels, frames: videoTHWs)
             promptTokens = try replaceVideoPlaceholders(
                 in: promptTokens, frames: videoTHWs, timestamps: videoTimestamps)
         }
