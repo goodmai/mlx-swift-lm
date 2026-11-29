@@ -17,10 +17,12 @@ public final class Qwen35MoE: Qwen35 {
             remapped[key] = value
         }
 
+        let numExperts = config.textConfiguration.numExperts
         for layer in 0 ..< config.textConfiguration.hiddenLayers {
             let prefixes = [
                 "model.language_model.layers.\(layer).mlp",
                 "language_model.model.layers.\(layer).mlp",
+                "model.layers.\(layer).mlp",
             ]
 
             for prefix in prefixes {
@@ -38,10 +40,27 @@ public final class Qwen35MoE: Qwen35 {
                     if let downProj = remapped.removeValue(forKey: downProjKey) {
                         remapped["\(prefix).switch_mlp.down_proj.weight"] = downProj
                     }
+                } else if numExperts > 0 {
+                    Self.stackUnfusedExperts(
+                        in: &remapped, prefix: prefix, numExperts: numExperts)
                 }
             }
         }
 
         return super.sanitize(weights: remapped)
+    }
+
+    private static func stackUnfusedExperts(
+        in weights: inout [String: MLXArray], prefix: String, numExperts: Int
+    ) {
+        for proj in ["gate_proj", "up_proj", "down_proj"] {
+            for suffix in ["weight", "scales", "biases"] {
+                guard weights["\(prefix).experts.0.\(proj).\(suffix)"] != nil else { continue }
+                let keys = (0 ..< numExperts).map { "\(prefix).experts.\($0).\(proj).\(suffix)" }
+                guard keys.allSatisfy({ weights[$0] != nil }) else { continue }
+                let stackedExperts = stacked(keys.compactMap { weights.removeValue(forKey: $0) })
+                weights["\(prefix).switch_mlp.\(proj).\(suffix)"] = stackedExperts
+            }
+        }
     }
 }
