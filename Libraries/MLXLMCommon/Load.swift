@@ -429,7 +429,7 @@ public func loadWeights(
                 updates.append((path, quantized))
             }
         }
-        model.update(modules: ModuleChildren.unflattened(updates))
+        applyQuantizedModules(updates, to: model)
     }
 
     // apply the loaded weights
@@ -477,5 +477,31 @@ public func loadWeights(
                         weightFileSelection: weightFileSelection)
                 })
         }
+    }
+}
+
+/// Install quantized replacements one parent at a time.
+///
+/// A single `update(modules:)` over the whole tree fails when the first element of a
+/// module array has no replacement (e.g. a mixed pack that keeps layer 0 in bf16):
+/// MLXNN picks the array branch from `values.first` and throws `unexpectedStructure`
+/// from a `try!`. Named children are set on their parent directly; array elements
+/// fall back to the tree update.
+func applyQuantizedModules(_ updates: [(String, Module)], to model: Module) {
+    guard !updates.isEmpty else { return }
+    let modules = Dictionary(model.namedModules(), uniquingKeysWith: { first, _ in first })
+    var nested = [(String, Module)]()
+    for (path, module) in updates {
+        let cut = path.lastIndex(of: ".")
+        let parentPath = cut.map { String(path[..<$0]) } ?? ""
+        let key = cut.map { String(path[path.index(after: $0)...]) } ?? path
+        if Int(key) == nil, let parent = parentPath.isEmpty ? model : modules[parentPath] {
+            parent.update(modules: ModuleChildren.unflattened([(key, module)]))
+        } else {
+            nested.append((path, module))
+        }
+    }
+    if !nested.isEmpty {
+        model.update(modules: ModuleChildren.unflattened(nested))
     }
 }
