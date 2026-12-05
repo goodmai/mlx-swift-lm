@@ -137,7 +137,8 @@ extension LoRALayer where Self: Linear {
             return QuantizedLinear(
                 weight: quantized.weight, bias: quantized.bias,
                 scales: quantized.scales, biases: quantized.biases,
-                groupSize: quantized.groupSize, bits: quantized.bits, mode: quantized.mode
+                groupSize: quantized.groupSize, bits: quantized.bits, mode: quantized.mode,
+                globalScale: quantized.globalScale
             )
         } else {
             return Linear(weight: weight, bias: bias)
@@ -156,7 +157,8 @@ extension QuantizedLinear {
             biases: biases,
             groupSize: groupSize,
             bits: bits,
-            mode: mode
+            mode: mode,
+            globalScale: globalScale
         )
     }
 }

@@ -158,7 +158,8 @@ public class QLoRALinear: QuantizedLinear, LoRALayer {
 
         super.init(
             weight: linear.weight, bias: linear.bias, scales: linear.scales, biases: linear.biases,
-            groupSize: linear.groupSize, bits: linear.bits, mode: linear.mode)
+            groupSize: linear.groupSize, bits: linear.bits, mode: linear.mode,
+            globalScale: linear.globalScale)
 
         // start frozen except for the lora keys
         freeze()
@@ -201,7 +202,7 @@ public class QLoRALinear: QuantizedLinear, LoRALayer {
     /// - ``LoRALinear/fused()``
     public func fused() -> Module {
         let weight = dequantizedWeight
-        let dtype = dequantizedWeight.dtype
+        let dtype = weight.dtype
         let loraB = (scale * loraB.T).asType(dtype)
         let loraA = loraA.T.asType(dtype)
         return QuantizedLinear(
@@ -209,7 +210,8 @@ public class QLoRALinear: QuantizedLinear, LoRALayer {
             bias: bias,
             groupSize: groupSize,
             bits: bits,
-            mode: mode
+            mode: mode,
+            globalScale: globalScale
         )
     }
 
