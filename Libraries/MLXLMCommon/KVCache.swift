@@ -1643,7 +1643,7 @@ public class MambaCache: ArraysCache {
         if let stored = speculativeReplay {
             let r = stored.record
             guard count >= 1, count <= r.checkpointCount else { return false }
-            let keep = r.totalTokens - count
+            let keep = (r.checkpointCount + 1) - count
             let batch = r.q.dim(0)
             let qSlice = batch == 1 ? r.q[0..., ..<keep, 0..., 0...] : contiguous(r.q[0..., ..<keep, 0..., 0...])
             let kSlice = batch == 1 ? r.k[0..., ..<keep, 0..., 0...] : contiguous(r.k[0..., ..<keep, 0..., 0...])
@@ -1662,7 +1662,23 @@ public class MambaCache: ArraysCache {
             offset = stored.offset
             leftPadding = stored.leftPadding.map { $0 - keep }
             lengths = stored.lengths.map { $0 - keep }
-            speculativeReplay = nil
+            let remaining = keep - 1
+            if remaining > 0 {
+                let updated = GatedDeltaReplayRecord(
+                    q: r.q, k: r.k, v: r.v, g: r.g, beta: r.beta,
+                    initialState: r.initialState,
+                    convWindow: r.convWindow,
+                    convKernelSize: r.convKernelSize,
+                    totalTokens: keep,
+                    checkpointCount: remaining)
+                speculativeReplay = StoredSpeculativeReplay(
+                    record: updated,
+                    offset: stored.offset,
+                    leftPadding: stored.leftPadding,
+                    lengths: stored.lengths)
+            } else {
+                speculativeReplay = nil
+            }
             return true
         }
         guard count >= 1, count <= speculativeCheckpoints.count else { return false }
