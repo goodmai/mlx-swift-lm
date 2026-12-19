@@ -15,7 +15,7 @@ import MLXNN
 /// preserves per-node dtype rounding (verified bitwise against the unfused
 /// chain on the real decode/prefill shapes, bf16 and f16), so this is
 /// bit-identical while cutting ~6 kernel launches per GDN layer per step.
-private let computeGatedDeltaG: @Sendable (MLXArray, MLXArray, MLXArray) -> MLXArray = compile(
+package let computeGatedDeltaG: @Sendable (MLXArray, MLXArray, MLXArray) -> MLXArray = compile(
     shapeless: true
 ) { aLog, a, dtBias in
     exp(-exp(aLog.asType(.float32)) * softplus(a + dtBias))
@@ -136,7 +136,7 @@ private final class GatedDeltaKernelManager: Sendable {
 
 // MARK: - Kernel Dispatch
 
-func gatedDeltaKernel(
+package func gatedDeltaKernel(
     q: MLXArray,
     k: MLXArray,
     v: MLXArray,
@@ -380,4 +380,81 @@ public func gatedDeltaUpdate(
     }
 
     return gatedDeltaOps(q: q, k: k, v: v, g: g, beta: beta, state: state, mask: mask)
+}
+
+package struct GatedDeltaReplayRecord {
+    package let q: MLXArray
+    package let k: MLXArray
+    package let v: MLXArray
+    package let g: MLXArray
+    package let beta: MLXArray
+    package let initialState: MLXArray
+    package let convWindow: MLXArray
+    package let convKernelSize: Int
+    package let totalTokens: Int
+    package let checkpointCount: Int
+
+    package init(
+        q: MLXArray,
+        k: MLXArray,
+        v: MLXArray,
+        g: MLXArray,
+        beta: MLXArray,
+        initialState: MLXArray,
+        convWindow: MLXArray,
+        convKernelSize: Int,
+        totalTokens: Int,
+        checkpointCount: Int
+    ) {
+        self.q = q
+        self.k = k
+        self.v = v
+        self.g = g
+        self.beta = beta
+        self.initialState = initialState
+        self.convWindow = convWindow
+        self.convKernelSize = convKernelSize
+        self.totalTokens = totalTokens
+        self.checkpointCount = checkpointCount
+    }
+}
+
+package func gatedDeltaUpdateWithReplay(
+    q: MLXArray,
+    k: MLXArray,
+    v: MLXArray,
+    a: MLXArray,
+    b: MLXArray,
+    aLog: MLXArray,
+    dtBias: MLXArray,
+    state: MLXArray?,
+    convWindow: MLXArray,
+    convKernelSize: Int,
+    checkpointCount: Int
+) -> (MLXArray, MLXArray, GatedDeltaReplayRecord?) {
+    let B = q.dim(0)
+    let S = q.dim(1)
+    let Dk = q.dim(3)
+    let Hv = v.dim(2)
+    let Dv = v.dim(3)
+    guard GatedDeltaKernelManager.shared.kernel != nil, Dk % 32 == 0, checkpointCount > 0, S > 1 else {
+        let (y, s) = gatedDeltaUpdate(
+            q: q, k: k, v: v, a: a, b: b, aLog: aLog, dtBias: dtBias, state: state, useKernel: true)
+        return (y, s, nil)
+    }
+    let beta = sigmoid(b).asType(.float32)
+    let g = computeGatedDeltaG(aLog, a, dtBias)
+    var initialState = state ?? MLXArray.zeros([B, Hv, Dv, Dk], dtype: .float32)
+    if initialState.dtype != .float32 {
+        initialState = initialState.asType(.float32)
+    }
+    let (y, finalState) = gatedDeltaKernel(q: q, k: k, v: v, g: g, beta: beta, state: initialState)
+    let record = GatedDeltaReplayRecord(
+        q: q, k: k, v: v, g: g, beta: beta,
+        initialState: initialState,
+        convWindow: convWindow,
+        convKernelSize: convKernelSize,
+        totalTokens: S,
+        checkpointCount: Swift.min(checkpointCount, S - 1))
+    return (y, finalState, record)
 }

@@ -342,18 +342,22 @@ final class Qwen35GatedDeltaNet: Module {
     ) -> MLXArray {
         let convState =
             cache?[0] ?? zeroStates(batch: inputs.dim(0), dtype: inputs.dtype).conv
-        let (out, newConvState, newRecState, checkpoints) = forward(
+        let (out, newConvState, newRecState, checkpoints, replay) = forward(
             inputs, convState: convState, recState: cache?[1], mask: mask,
             checkpointAfter: checkpointAfter)
         if let cache {
             cache[0] = newConvState
             cache[1] = newRecState
             cache.discardSpeculativeCheckpoint()
-            for (index, checkpoint) in checkpoints.enumerated() {
-                cache.saveSpeculativeCheckpoint(
-                    convState: checkpoint.conv,
-                    recurrentState: checkpoint.recurrent,
-                    advancedBy: index + 1)
+            if let replay {
+                cache.saveSpeculativeReplay(replay)
+            } else {
+                for (index, checkpoint) in checkpoints.enumerated() {
+                    cache.saveSpeculativeCheckpoint(
+                        convState: checkpoint.conv,
+                        recurrentState: checkpoint.recurrent,
+                        advancedBy: index + 1)
+                }
             }
             cache.advance(inputs.dim(1))
         }
@@ -382,7 +386,8 @@ final class Qwen35GatedDeltaNet: Module {
         output: MLXArray,
         convState: MLXArray,
         recurrentState: MLXArray,
-        checkpoints: [(conv: MLXArray, recurrent: MLXArray)]
+        checkpoints: [(conv: MLXArray, recurrent: MLXArray)],
+        replay: GatedDeltaReplayRecord?
     ) {
         let B = x.dim(0)
         let S = x.dim(1)
@@ -395,10 +400,18 @@ final class Qwen35GatedDeltaNet: Module {
 
         let fusedDecode =
             S == 1 && mask == nil && (qkv.dtype == .float16 || qkv.dtype == .bfloat16)
-        let (convPre, newConvState) =
-            fusedDecode
-            ? decodeConv(convState: convState, qkv: qkv)
-            : generalConv(convState: convState, qkv: qkv)
+        let convInput: MLXArray?
+        let convPre: MLXArray
+        let newConvState: MLXArray
+        if fusedDecode {
+            (convPre, newConvState) = decodeConv(convState: convState, qkv: qkv)
+            convInput = nil
+        } else {
+            let fullInput = concatenated([convState, qkv], axis: 1)
+            convInput = fullInput
+            convPre = conv1d(fullInput)
+            newConvState = contiguous(fullInput[0..., (-(convKernelSize - 1))..., 0...])
+        }
         let convOut = silu(convPre)
 
         let convSplit = MLX.split(convOut, indices: [keyDim, 2 * keyDim], axis: -1)
@@ -414,6 +427,25 @@ final class Qwen35GatedDeltaNet: Module {
         let kNormed =
             MLXArray(invScale).asType(dtype)
             * MLXFast.rmsNorm(k, weight: MLXArray.mlxNone, eps: 1e-6)
+
+        if let ckpt = checkpointAfter, ckpt > 0, S > 1, mask == nil, !training, let convInput {
+            let (out, finalRecState, replay) = gatedDeltaUpdateWithReplay(
+                q: qNormed,
+                k: kNormed,
+                v: v,
+                a: a,
+                b: b,
+                aLog: aLog,
+                dtBias: dtBias,
+                state: recState,
+                convWindow: convInput,
+                convKernelSize: convKernelSize,
+                checkpointCount: ckpt)
+            if let replay {
+                let gated = norm(out, gate: z)
+                return (outProj(gated.reshaped(B, S, -1)), newConvState, finalRecState, [], replay)
+            }
+        }
 
         let splits = Array(1 ..< Swift.min(checkpointAfter ?? 0, S - 1) + 1)
         var outs: [MLXArray] = []
@@ -436,8 +468,8 @@ final class Qwen35GatedDeltaNet: Module {
             guard end < S else { continue }
             let checkpointConv: MLXArray
             if convKernelSize > 1 {
-                let convInput = concatenated([convState, qkv], axis: 1)
-                checkpointConv = contiguous(convInput[0..., end ..< (end + convKernelSize - 1), 0...])
+                let window = convInput ?? concatenated([convState, qkv], axis: 1)
+                checkpointConv = contiguous(window[0..., end ..< (end + convKernelSize - 1), 0...])
             } else {
                 checkpointConv = MLXArray.zeros([B, 0, convDim], dtype: qkv.dtype)
             }
@@ -446,7 +478,7 @@ final class Qwen35GatedDeltaNet: Module {
         let out = outs.count == 1 ? outs[0] : concatenated(outs, axis: 1)
 
         let gated = norm(out, gate: z)
-        return (outProj(gated.reshaped(B, S, -1)), newConvState, newRecState!, checkpoints)
+        return (outProj(gated.reshaped(B, S, -1)), newConvState, newRecState!, checkpoints, nil)
     }
 
     /// The S == 1 depthwise conv as elementwise multiply-adds, so `compile`
@@ -821,7 +853,7 @@ final class Qwen35DecoderLayer: Module {
     func linearLayerBody(x: MLXArray, convState: MLXArray, recState: MLXArray) -> (
         MLXArray, MLXArray, MLXArray
     ) {
-        let (r, newConvState, newRecState, _) = linearAttn!.forward(
+        let (r, newConvState, newRecState, _, _) = linearAttn!.forward(
             inputLayerNorm(x), convState: convState, recState: recState, mask: nil)
         let h = x + r
         return (h + mlpForward(postAttentionLayerNorm(h)), newConvState, newRecState)

@@ -1594,19 +1594,26 @@ public class MambaCache: ArraysCache {
         var lengths: MLXArray?
     }
 
+    private struct StoredSpeculativeReplay {
+        var record: GatedDeltaReplayRecord
+        var offset: Int
+        var leftPadding: MLXArray?
+        var lengths: MLXArray?
+    }
+
     private var speculativeCheckpoints: [SpeculativeCheckpoint] = []
+    private var speculativeReplay: StoredSpeculativeReplay?
 
     public init(leftPadding: [Int]? = nil) {
         super.init(size: 2, leftPadding: leftPadding)
     }
 
-    /// Save the recurrent state at the last unconditionally committed token
-    /// inside a speculative verification pass.
     package func saveSpeculativeCheckpoint(
         convState: MLXArray,
         recurrentState: MLXArray,
         advancedBy tokenCount: Int
     ) {
+        speculativeReplay = nil
         speculativeCheckpoints.append(SpeculativeCheckpoint(
             state: [convState, recurrentState],
             offset: offset,
@@ -1614,16 +1621,66 @@ public class MambaCache: ArraysCache {
             lengths: lengths.map { $0 - tokenCount }))
     }
 
+    package func saveSpeculativeReplay(_ record: GatedDeltaReplayRecord) {
+        speculativeCheckpoints.removeAll()
+        speculativeReplay = StoredSpeculativeReplay(
+            record: record,
+            offset: offset,
+            leftPadding: leftPadding,
+            lengths: lengths)
+    }
+
     package var hasSpeculativeCheckpoint: Bool {
-        !speculativeCheckpoints.isEmpty
+        !speculativeCheckpoints.isEmpty || speculativeReplay != nil
     }
 
     package var speculativeCheckpointCount: Int {
-        speculativeCheckpoints.count
+        Swift.max(speculativeCheckpoints.count, speculativeReplay?.record.checkpointCount ?? 0)
     }
 
     @discardableResult
     package func restoreSpeculativeCheckpoint(rewinding count: Int = 1) -> Bool {
+        if let stored = speculativeReplay {
+            let r = stored.record
+            guard count >= 1, count <= r.checkpointCount else { return false }
+            let keep = (r.checkpointCount + 1) - count
+            let batch = r.q.dim(0)
+            let qSlice = batch == 1 ? r.q[0..., ..<keep, 0..., 0...] : contiguous(r.q[0..., ..<keep, 0..., 0...])
+            let kSlice = batch == 1 ? r.k[0..., ..<keep, 0..., 0...] : contiguous(r.k[0..., ..<keep, 0..., 0...])
+            let vSlice = batch == 1 ? r.v[0..., ..<keep, 0..., 0...] : contiguous(r.v[0..., ..<keep, 0..., 0...])
+            let gSlice = batch == 1 ? r.g[0..., ..<keep, 0...] : contiguous(r.g[0..., ..<keep, 0...])
+            let bSlice = batch == 1 ? r.beta[0..., ..<keep, 0...] : contiguous(r.beta[0..., ..<keep, 0...])
+            let (_, rewoundState) = gatedDeltaKernel(
+                q: qSlice, k: kSlice, v: vSlice, g: gSlice, beta: bSlice, state: r.initialState)
+            let convState: MLXArray
+            if r.convKernelSize > 1 {
+                convState = contiguous(r.convWindow[0..., keep ..< (keep + r.convKernelSize - 1), 0...])
+            } else {
+                convState = MLXArray.zeros([r.convWindow.dim(0), 0, r.convWindow.dim(2)], dtype: r.convWindow.dtype)
+            }
+            cache = [convState, rewoundState]
+            offset = stored.offset
+            leftPadding = stored.leftPadding.map { $0 - keep }
+            lengths = stored.lengths.map { $0 - keep }
+            let remaining = keep - 1
+            if remaining > 0 {
+                let updated = GatedDeltaReplayRecord(
+                    q: r.q, k: r.k, v: r.v, g: r.g, beta: r.beta,
+                    initialState: r.initialState,
+                    convWindow: r.convWindow,
+                    convKernelSize: r.convKernelSize,
+                    totalTokens: keep,
+                    checkpointCount: remaining)
+                speculativeReplay = StoredSpeculativeReplay(
+                    record: updated,
+                    offset: stored.offset,
+                    leftPadding: stored.leftPadding,
+                    lengths: stored.lengths)
+            } else {
+                speculativeReplay = nil
+            }
+            return true
+        }
         guard count >= 1, count <= speculativeCheckpoints.count else { return false }
         let checkpoint = speculativeCheckpoints[speculativeCheckpoints.count - count]
         cache = checkpoint.state
@@ -1636,6 +1693,7 @@ public class MambaCache: ArraysCache {
 
     package func discardSpeculativeCheckpoint() {
         speculativeCheckpoints.removeAll()
+        speculativeReplay = nil
     }
 
     public override func copy() -> any KVCache {

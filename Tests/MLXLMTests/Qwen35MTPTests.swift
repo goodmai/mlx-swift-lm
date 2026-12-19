@@ -387,6 +387,58 @@ struct Qwen35MTPMetalTests {
         #expect(allClose(restored[0], checkpointConv, rtol: 0, atol: 0).item(Bool.self))
         #expect(allClose(restored[1], checkpointState, rtol: 0, atol: 0).item(Bool.self))
     }
+
+    @Test
+    func testQwen35GDNReplayShortCheckpointAndDoubleRewind() throws {
+        let json = qwen35TextConfigJSON(mtpLayers: 1)
+            .replacingOccurrences(of: "\"hidden_size\": 16", with: "\"hidden_size\": 32")
+            .replacingOccurrences(of: "\"linear_key_head_dim\": 8", with: "\"linear_key_head_dim\": 32")
+            .replacingOccurrences(of: "\"linear_value_head_dim\": 8", with: "\"linear_value_head_dim\": 32")
+        let cfg = try JSONDecoder().decode(MLXLLM.Qwen35TextConfiguration.self, from: Data(json.utf8))
+        let layer = MLXLLM.Qwen35GatedDeltaNet(cfg)
+        layer.train(false)
+        let input = MLXRandom.normal([1, 4, 32])
+        let nextToken = MLXRandom.normal([1, 1, 32])
+
+        let shortCache = MambaCache()
+        let prefix1Cache = MambaCache()
+        _ = layer(input, cache: shortCache, checkpointAfter: 1)
+        _ = layer(input[0..., ..<1, 0...], cache: prefix1Cache)
+        #expect(shortCache.restoreSpeculativeCheckpoint(rewinding: 1))
+        for (actual, ref) in zip(shortCache.state, prefix1Cache.state) {
+            eval(actual, ref)
+            #expect(allClose(actual, ref, rtol: gdnStateTolerance, atol: gdnStateTolerance).item(Bool.self))
+        }
+        let shortCont = layer(nextToken, cache: shortCache)
+        let prefix1Cont = layer(nextToken, cache: prefix1Cache)
+        eval(shortCont, prefix1Cont)
+        #expect(allClose(shortCont, prefix1Cont, rtol: gdnStateTolerance, atol: gdnStateTolerance).item(Bool.self))
+
+        let specCache = MambaCache()
+        let prefix3Cache = MambaCache()
+        let prefix2Cache = MambaCache()
+        _ = layer(input, cache: specCache, checkpointAfter: 3)
+        _ = layer(input[0..., ..<3, 0...], cache: prefix3Cache)
+        _ = layer(input[0..., ..<2, 0...], cache: prefix2Cache)
+
+        #expect(specCache.restoreSpeculativeCheckpoint(rewinding: 1))
+        for (actual, ref) in zip(specCache.state, prefix3Cache.state) {
+            eval(actual, ref)
+            #expect(allClose(actual, ref, rtol: gdnStateTolerance, atol: gdnStateTolerance).item(Bool.self))
+        }
+        #expect(specCache.hasSpeculativeCheckpoint)
+        #expect(specCache.speculativeCheckpointCount == 2)
+
+        #expect(specCache.restoreSpeculativeCheckpoint(rewinding: 1))
+        for (actual, ref) in zip(specCache.state, prefix2Cache.state) {
+            eval(actual, ref)
+            #expect(allClose(actual, ref, rtol: gdnStateTolerance, atol: gdnStateTolerance).item(Bool.self))
+        }
+        let specCont = layer(nextToken, cache: specCache)
+        let prefix2Cont = layer(nextToken, cache: prefix2Cache)
+        eval(specCont, prefix2Cont)
+        #expect(allClose(specCont, prefix2Cont, rtol: gdnStateTolerance, atol: gdnStateTolerance).item(Bool.self))
+    }
 }
 
 @Suite(.serialized)

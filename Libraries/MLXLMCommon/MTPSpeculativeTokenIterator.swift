@@ -503,36 +503,57 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         let mainLogits = mainResult.logits
         mainState = mainResult.state
 
-        eval(flatDraftTokens)
-        let draftTokensList = flatDraftTokens.asArray(Int.self)
-
+        let draftTokensList: [Int]
         var accepted = 0
         var finalToken: MLXArray?
-        for i in 0 ..< numDraft {
-            var logits = mainLogits[0..., verifyStart + i, 0...]
-            logits = processor?.process(logits: logits) ?? logits
-            let targetToken = sampler.sample(logits: logits)
-            eval(targetToken)
-            let targetTokenValue = targetToken.item(Int.self)
-            processor?.didSample(token: targetToken)
-            pendingTokens.append(targetTokenValue)
-            guard targetTokenValue == draftTokensList[i] else {
-                finalToken = targetToken
-                break
+        if processor == nil, sampler is ArgMaxSampler {
+            let targetPreds = argMax(
+                mainLogits[0..., verifyStart ..< (verifyStart + numDraft + 1), 0...],
+                axis: -1
+            ).flattened()
+            eval(flatDraftTokens, targetPreds)
+            draftTokensList = flatDraftTokens.asArray(Int.self)
+            let targetList = targetPreds.asArray(Int.self)
+            for i in 0 ..< numDraft {
+                let targetTokenValue = targetList[i]
+                pendingTokens.append(targetTokenValue)
+                guard targetTokenValue == draftTokensList[i] else {
+                    finalToken = targetPreds[i ..< (i + 1)]
+                    break
+                }
+                accepted += 1
             }
-            accepted += 1
-        }
+            if finalToken == nil {
+                pendingTokens.append(targetList[accepted])
+                finalToken = targetPreds[accepted ..< (accepted + 1)]
+            }
+        } else {
+            eval(flatDraftTokens)
+            draftTokensList = flatDraftTokens.asArray(Int.self)
+            for i in 0 ..< numDraft {
+                var logits = mainLogits[0..., verifyStart + i, 0...]
+                logits = processor?.process(logits: logits) ?? logits
+                let targetToken = sampler.sample(logits: logits)
+                eval(targetToken)
+                let targetTokenValue = targetToken.item(Int.self)
+                processor?.didSample(token: targetToken)
+                pendingTokens.append(targetTokenValue)
+                guard targetTokenValue == draftTokensList[i] else {
+                    finalToken = targetToken
+                    break
+                }
+                accepted += 1
+            }
 
-        // Only the all-accepted path samples the bonus row. On rejection the
-        // mismatching target sample above is already the emitted correction.
-        if finalToken == nil {
-            var logits = mainLogits[0..., verifyStart + accepted, 0...]
-            logits = processor?.process(logits: logits) ?? logits
-            let bonus = sampler.sample(logits: logits)
-            eval(bonus)
-            processor?.didSample(token: bonus)
-            pendingTokens.append(bonus.item(Int.self))
-            finalToken = bonus
+            if finalToken == nil {
+                var logits = mainLogits[0..., verifyStart + accepted, 0...]
+                logits = processor?.process(logits: logits) ?? logits
+                let bonus = sampler.sample(logits: logits)
+                eval(bonus)
+                processor?.didSample(token: bonus)
+                pendingTokens.append(bonus.item(Int.self))
+                finalToken = bonus
+            }
         }
         let emittedFinalToken = finalToken!
         committedPendingTokenCount = accepted
